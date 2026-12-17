@@ -3,6 +3,7 @@ name = "shibomi-native"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license = "MIT"
 description = "Native (Rust, oxc) prototype of shibomi's compression-guided renaming"
 
 [dependencies]
@@ -13,9 +14,15 @@ oxc_semantic = "0.163.0"
 oxc_span = "0.163.0"
 oxc_syntax = "0.163.0"
 flate2 = { version = "1.1", default-features = false, features = ["zlib"] }
+# Build zlib from its bundled source and link it in, so the binary needs no libz on the machine it runs on.
+libz-sys = { version = "1.1", default-features = false, features = ["static", "libc"] }
 rayon = "1.12"
 serde_json = "1"
 brotli = "9.1.6"
 
 [profile.release]
 debug = 1
+
+# musl's malloc makes the search about 7 times slower (many threads allocate at once); mimalloc brings it back.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

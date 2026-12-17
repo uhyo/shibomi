@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { rename } from './index.mjs'
+import { resolveNative } from './binary.mjs'
 
 const CACHE_VERSION = 2
 const sourceTypeOf = (format) => (format === 'es' || format === 'esm' || format === 'module' ? 'module' : 'script')
@@ -31,9 +32,10 @@ const matches = (pattern, name) => pattern === undefined ? true
  * @param {number} [options.passes] most passes per start (default 12)
  * @param {number} [options.seconds] also stop each start after this long (makes builds depend on machine speed)
  * @param {number} [options.candidates]
- * @param {string} [options.native] path of the shibomi-native executable (gzip only); much faster
+ * @param {string|'auto'|false} [options.native] where the search runs (default 'auto': the prebuilt Rust binary
+ *   installed with shibomi, else JS; false: JS; or the path of a shibomi-native executable). Rust is much faster.
  * @param {boolean|string[]} [options.shape] before renaming, reorder function declarations and respell some
- *   expressions to compress smaller (true: the default kinds; or a list of kinds). Needs `native`.
+ *   expressions to compress smaller (true: the default kinds; or a list of kinds). Needs the Rust binary.
  * @param {number} [options.shapePasses]
  * @param {string|RegExp|Function|Array} [options.include] chunk file names to rename (default: all .js/.mjs/.cjs)
  * @param {string|RegExp|Function|Array} [options.exclude]
@@ -49,7 +51,8 @@ export default function shibomi(options = {}) {
   const cacheDir = options.cache === false ? null : resolve(options.cache ?? join('node_modules', '.cache', 'shibomi'))
   const renameOptions = {
     target: options.target ?? 'gzip', level: options.level, starts: options.starts, maxPasses: options.passes,
-    seconds: options.seconds, candidates: options.candidates, native: options.native,
+    seconds: options.seconds, candidates: options.candidates,
+    native: resolveNative(options.native ?? 'auto', { seconds: options.seconds, starts: options.starts }),
     shape: options.shape || undefined, shapePasses: options.shapePasses,
   }
   for (const k of Object.keys(renameOptions)) if (renameOptions[k] === undefined) delete renameOptions[k]

@@ -1,12 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 import * as espree from 'espree'
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping'
 import { findSites, findLists, applyShape, sameShape, shape, rename, shapeSourceMap } from '../src/index.mjs'
+import { findNative } from '../src/binary.mjs'
 
-const NATIVE = fileURLToPath(new URL('../native/target/release/shibomi-native', import.meta.url))
+// The binary the package would use: SHIBOMI_NATIVE, an installed platform package, or a local build.
+const NATIVE = findNative()
 
 test('the check accepts each allowed change and refuses look-alikes', () => {
   const cases = [
@@ -103,7 +103,7 @@ test('shape() takes given choices, checks them, and keeps the input when they fa
   assert.equal(lists.length, 1)
 })
 
-test('rename with shape: native search, both checks, chained source map', { skip: !existsSync(NATIVE) && 'native build missing' }, async () => {
+test('rename with shape: native search, both checks, chained source map', { skip: !NATIVE && 'native build missing' }, async () => {
   const fns = Array.from({ length: 12 }, (_, i) => `function f${i}(a,b){if(a===${i % 3}||b===null)return a*2;return f${(i + 5) % 12}(b,a)+"${'xyzw'[i % 4]}"}`)
   const code = fns.join('') + 'export{' + fns.map((_, i) => 'f' + i).join(',') + '}'
   const r = await rename(code, { native: NATIVE, shape: true, sourceMap: true, source: 'in.js' })
@@ -117,7 +117,7 @@ test('rename with shape: native search, both checks, chained source map', { skip
   assert.equal(again.code, r.code)
 })
 
-test('native search for brotli and both: same behavior, and no target size grows', { skip: !existsSync(NATIVE) && 'native build missing' }, async () => {
+test('native search for brotli and both: same behavior, and no target size grows', { skip: !NATIVE && 'native build missing' }, async () => {
   const fns = Array.from({ length: 12 }, (_, i) => `function f${i}(a,b){if(a===${i % 3}||b===null)return a*2;return f${(i + 5) % 12}(b,a)+"${'xyzw'[i % 4]}"}`)
   const code = fns.join('') + 'export{' + fns.map((_, i) => 'f' + i).join(',') + '}'
   const ref = await import('data:text/javascript,' + encodeURIComponent(code))

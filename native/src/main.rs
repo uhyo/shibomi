@@ -18,6 +18,11 @@ mod search;
 use rayon::prelude::*;
 use std::time::Instant;
 
+// musl's allocator is slow when many threads allocate (see Cargo.toml).
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut opt = |k: &str| -> Option<String> {

@@ -1,0 +1,59 @@
+name: CI
+
+# Every push to master and every pull request: the JS tests (with the Rust binary built, so the native tests run
+# too), the installed-package smoke test with and without the prebuilt binary, and the browser test in the Chrome
+# that GitHub's Ubuntu runners have. Only Linux x64 here; the release workflow builds and checks every platform.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: cargo-${{ runner.os }}-musl-${{ hashFiles('native/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-musl-
+      - name: Build the Rust binary (static, as released)
+        run: |
+          sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --manifest-path native/Cargo.toml --target x86_64-unknown-linux-musl
+          # The tests look for a local build here.
+          mkdir -p native/target/release
+          cp native/target/x86_64-unknown-linux-musl/release/shibomi-native native/target/release/shibomi-native
+      - run: npm ci
+      - run: npm test
+      - name: Smoke test of the installed package
+        run: |
+          node scripts/platform-package.mjs x86_64-unknown-linux-musl native/target/release/shibomi-native "$RUNNER_TEMP/linux-x64"
+          npm run smoke -- "$RUNNER_TEMP/linux-x64"
+          npm run smoke
+      - name: Browser test (Google Chrome)
+        if: matrix.node == 24
+        run: npm run test:browser

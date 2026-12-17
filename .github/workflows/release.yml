@@ -1,0 +1,137 @@
+name: Release
+
+# Builds shibomi-native for every platform, checks each build, and publishes shibomi and its platform packages to
+# npm when a tag v<version> is pushed. Nothing else publishes: run it by hand (workflow_dispatch) for a dry run,
+# which builds and checks everything, runs `npm publish --dry-run`, and keeps the packed tarballs as an artifact.
+#
+# Publishing uses npm's trusted publishing (OIDC), so no npm token is kept anywhere: each package's settings on
+# npmjs.com must name this repository, this workflow (release.yml) and the environment `npm`. A version that npm
+# already has (for example one first published by hand from the dry run's tarballs) is skipped.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, run: true }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, run: true }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel, run: true }
+          - { target: aarch64-apple-darwin, runner: macos-latest, run: true }
+          - { target: x86_64-pc-windows-msvc, runner: windows-latest, run: true }
+          # Cross-compiled on x64 Windows, so it is built but not run.
+          - { target: aarch64-pc-windows-msvc, runner: windows-latest, run: false }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Release binaries carry no debug information (Cargo.toml keeps some for profiling local builds).
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - if: contains(matrix.target, 'linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --manifest-path native/Cargo.toml --target ${{ matrix.target }}
+      - name: Make the platform package
+        run: |
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          node scripts/platform-package.mjs ${{ matrix.target }} "native/target/${{ matrix.target }}/release/shibomi-native$ext" "dist-npm/${{ matrix.target }}"
+          ls -l "dist-npm/${{ matrix.target }}"
+      - if: matrix.run
+        run: npm ci
+      - name: Check the build (Rust search inside the JS tests, then the installed package)
+        if: matrix.run
+        run: |
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          export SHIBOMI_NATIVE="$PWD/dist-npm/${{ matrix.target }}/shibomi-native$ext"
+          "$SHIBOMI_NATIVE" --sizes package.json
+          npm test
+          unset SHIBOMI_NATIVE
+          npm run smoke -- "dist-npm/${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.target }}
+          path: dist-npm/${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm's trusted publishing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Check npm's version
+        run: |
+          node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number)
+            if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) process.exit(1)
+          ' "$(npm --version)" || npm install -g npm@^11.5.1
+          npm --version
+      - run: npm ci
+      - run: npm test
+        env:
+          SHIBOMI_NATIVE: '0'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: dist-npm
+      - name: Check the tag and list the platform packages
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then node scripts/release-prepare.mjs "$GITHUB_REF_NAME"; else node scripts/release-prepare.mjs; fi
+          git diff package.json
+      - name: Publish (dry run unless a tag was pushed)
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [[ "$version" == *-* ]]; then dist_tag=next; else dist_tag=latest; fi
+          dry=(); [[ "$GITHUB_EVENT_NAME" == push ]] || dry=(--dry-run)
+          mkdir -p tarballs
+          publish() {
+            local dir=$1 name
+            name=$(node -p "require('./$dir/package.json').name")
+            npm pack "./$dir" --pack-destination tarballs >/dev/null
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "npm already has $name@$version, so it is not published again."
+              return
+            fi
+            npm publish "./$dir" --access public --tag "$dist_tag" "${dry[@]}"
+          }
+          # The platform packages first, so that shibomi's optionalDependencies exist when it appears.
+          for dir in dist-npm/npm-*; do chmod +x "$dir"/shibomi-native* ; publish "$dir"; done
+          publish .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarballs
+          path: tarballs

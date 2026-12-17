@@ -1,12 +1,33 @@
 {
   "name": "shibomi",
   "version": "0.0.0",
-  "private": true,
-  "description": "Prototype: rename local variables of an already-minified JS bundle so that it compresses better (gzip or brotli).",
+  "description": "Renames the local variables of minified JavaScript so that it compresses smaller with gzip or Brotli. CLI, library, and a Vite / Rollup / Rolldown plugin.",
+  "keywords": [
+    "minify",
+    "minifier",
+    "mangle",
+    "gzip",
+    "brotli",
+    "compression",
+    "bundle-size",
+    "vite-plugin",
+    "rollup-plugin",
+    "rolldown-plugin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/uhyo/shibomi.git"
+  },
+  "homepage": "https://github.com/uhyo/shibomi#readme",
+  "bugs": {
+    "url": "https://github.com/uhyo/shibomi/issues"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.mjs",
-    "./plugin": "./src/plugin.mjs"
+    "./plugin": "./src/plugin.mjs",
+    "./package.json": "./package.json"
   },
   "bin": {
     "shibomi": "./bin/shibomi.mjs"
@@ -16,10 +37,13 @@
     "src"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:native": "cargo build --release --manifest-path native/Cargo.toml",
+    "smoke": "node scripts/smoke.mjs",
+    "test:browser": "node test/browser/run.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@babel/parser": "^7.26.0",
@@ -35,6 +59,9 @@
     "@jridgewell/trace-mapping": "^0.3.31",
     "@rollup/plugin-terser": "^1.1.0",
     "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "rolldown": "^1.5.1",
     "rollup": "^4.71.1",
     "vite": "^8.4.4"

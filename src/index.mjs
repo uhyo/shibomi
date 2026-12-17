@@ -3,11 +3,13 @@ import { search, frequencyNames, compressedSize, targetSizes, total, smaller, TA
 import { sameProgram, sameShape } from './verify.mjs'
 import { renameSourceMap, identityMap, shapeSourceMap } from './sourcemap.mjs'
 import { nativeNames, nativeShape } from './native.mjs'
+import { findNative, resolveNative } from './binary.mjs'
 import { findSites, findLists, applyShape, SHAPE_KINDS } from './shape.mjs'
 import { parse } from '@babel/parser'
 import { Worker } from 'node:worker_threads'
 import { availableParallelism } from 'node:os'
 
+export { findNative, resolveNative }
 export { analyze, emit, edits, search, frequencyNames, compressedSize, targetSizes, TARGETS, sameProgram, sameShape, renameSourceMap, identityMap, shapeSourceMap, findSites, findLists, applyShape, SHAPE_KINDS }
 
 /** Shape kinds used when `shape: true`. `quote` is left out: in tests it never made a file smaller. */
@@ -32,6 +34,7 @@ const resolveSourceType = (code, sourceType) => sourceType && sourceType !== 'au
  * why).
  */
 export async function shape(code, options = {}) {
+  options = { ...options, native: resolveNative(options.native) }
   const kinds = options.kinds ?? DEFAULT_SHAPE
   for (const k of kinds) if (!SHAPE_KINDS.includes(k)) throw new Error(`unknown shape kind "${k}"`)
   const sourceType = resolveSourceType(code, options.sourceType)
@@ -57,7 +60,7 @@ export async function shape(code, options = {}) {
     ({ choices, orders } = given)
     report.given = true
   } else {
-    if (!options.native) throw new Error('shape needs the native build (option native)')
+    if (!options.native) throw new Error('shape needs the native binary (option native: a path, or \'auto\' with a prebuilt binary installed)')
     const r = await nativeShape(options.native, code, sites, lists, { target, maxPasses: options.maxPasses ?? 6, threads: options.threads })
     choices = r.choices; orders = r.orders
     report.search = { ms: r.ms, passes: r.report.passes, moves: r.report.moves, changed: r.report.changed }
@@ -94,7 +97,8 @@ async function terserCode(code, sourceType) {
  * options: target 'gzip'|'brotli'|'both' (both: smaller in total, larger for neither; measured at gzip 6 and
  * Brotli 11), level (gzip or brotli target), starts ['input','frequency','terser'], maxPasses, seconds (per start),
  * candidates, sourceType 'auto'|'module'|'script', verify (default true), parallel (default true), onProgress,
- * native (path of the shibomi-native executable: search in Rust; no `seconds` or `terser` start),
+ * native (path of the shibomi-native executable: search in Rust; no `seconds` or `terser` start; 'auto': the
+ * prebuilt binary if one is installed and no option needs the JS search, else JS; false: JS),
  * sourceMap (true: also return `map`), inputSourceMap (the map of `code`, object or JSON string; implies sourceMap),
  * file (the `file` field of the returned map), source (the `sources` entry of the returned map when there is no
  * input map), names (skip the search and use these names, one per binding of `analyze(code)`, after checking them),
@@ -103,6 +107,7 @@ async function terserCode(code, sourceType) {
  * Returns { code, map, names, shape, report }; report.input is the size before shaping, report.shape the shape step.
  */
 export async function rename(code, options = {}) {
+  if (options.native === 'auto' || options.native === true || options.native === false || options.native === 'off') options = { ...options, native: resolveNative(options.native, options) }
   if (options.shape) {
     // Shape first, then rename the shaped code; each step has its own check, and the maps are chained.
     const kinds = options.shape === true ? DEFAULT_SHAPE : options.shape
@@ -121,7 +126,7 @@ export async function rename(code, options = {}) {
   const A = analyze(code, { sourceType: options.sourceType ?? 'auto' })
   const sourceType = A.sourceType
   const inputSizes = targetSizes(code, { target, level })
-  const report = { sourceType, bindings: A.bindings.length, fixed: A.fixedReasons, target, level, input: total(inputSizes), inputSizes, starts: [] }
+  const report = { sourceType, bindings: A.bindings.length, fixed: A.fixedReasons, target, level, engine: options.native ? 'native' : 'js', input: total(inputSizes), inputSizes, starts: [] }
   const wantMap = options.sourceMap || options.inputSourceMap != null
   const finish = (names, sizes, start) => {
     report.output = total(sizes); report.outputSizes = sizes; report.bestStart = start

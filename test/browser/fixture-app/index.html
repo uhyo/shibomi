@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>shibomi fixture</title></head>
+<body><pre id="out">running</pre>
+<script type="module">
+import { run } from '../../fixtures/app/main.js'
+run().then((r) => { document.getElementById('out').textContent = r }, (e) => { document.getElementById('out').textContent = 'error: ' + e })
+</script></body></html>

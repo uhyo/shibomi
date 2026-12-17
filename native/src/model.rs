@@ -116,7 +116,13 @@ impl Target {
         if m.len() == 1 {
             vec![m[0].size(t)]
         } else {
-            m.par_iter().map(|m| m.size(t)).collect()
+            // Plain threads, not rayon: this also runs on a pass's size thread (see search_model), and a rayon job
+            // sent from there waits for a free pool thread. When the pool has no more threads than there are starts,
+            // every pool thread is a start waiting for its size thread, and the search never ends.
+            std::thread::scope(|s| {
+                let hs: Vec<_> = m.iter().map(|m| s.spawn(move || m.size(t))).collect();
+                hs.into_iter().map(|h| h.join().expect("size thread")).collect()
+            })
         }
     }
     /// One score from the models' estimates (bits); None when a change is not allowed.

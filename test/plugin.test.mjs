@@ -7,10 +7,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as espree from 'espree'
 import { TraceMap, originalPositionFor, sourceContentFor } from '@jridgewell/trace-mapping'
 import shibomi from '../src/plugin.mjs'
+import { findNative } from '../src/binary.mjs'
 
 const fixture = fileURLToPath(new URL('./fixtures/app/', import.meta.url))
 const input = join(fixture, 'main.js')
-const plugin = () => shibomi({ cache: false, log: false, starts: ['frequency'], passes: 2 })
+// native: false keeps these on the JS search; the native search has its own test below.
+const plugin = () => shibomi({ cache: false, log: false, starts: ['frequency'], passes: 2, native: false })
 
 const builders = {
   async rolldown(out, plugins, sourcemap = true) {
@@ -96,8 +98,9 @@ test('the cache gives the same output', async () => {
   for (const f of jsFiles(a)) assert.equal(readFileSync(join(b, f), 'utf8'), readFileSync(join(a, f), 'utf8'))
 })
 
-const NATIVE = fileURLToPath(new URL('../native/target/release/shibomi-native', import.meta.url))
-test('rolldown with shape: same behavior, source maps still point at the same text', { skip: !existsSync(NATIVE) && 'native build missing' }, async () => {
+// The binary the package would use: SHIBOMI_NATIVE, an installed platform package, or a local build.
+const NATIVE = findNative()
+test('rolldown with shape: same behavior, source maps still point at the same text', { skip: !NATIVE && 'native build missing' }, async () => {
   const base = mkdtempSync(join(tmpdir(), 'shibomi-shape-base-')), out = mkdtempSync(join(tmpdir(), 'shibomi-shape-'))
   await builders.rolldown(base, [])
   await builders.rolldown(out, [shibomi({ cache: false, log: false, native: NATIVE, shape: true })])
