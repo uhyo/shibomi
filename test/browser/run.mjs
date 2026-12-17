@@ -117,6 +117,7 @@ try {
       const errors = []
       page.on('pageerror', (e) => errors.push(`page error: ${e.message}`))
       page.on('console', (m) => { if (m.type() === 'error') errors.push(`console error: ${m.text()}`) })
+      page.on('response', (r) => { if (r.status() >= 400) errors.push(`HTTP ${r.status()} for ${r.url()}`) })
       try {
         await page.goto(`http://127.0.0.1:${server.address().port}/index.html`)
         results[variant] = await drive(page)
