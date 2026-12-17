@@ -236,9 +236,8 @@ struct State {
     /// 3-byte strings written since the index was built (same-length renames), by hash, in text order.
     overlay: HashMap<usize, Vec<u32>>,
     toks: Vec<Tok>,
-    fresh: Vec<bool>,
-    fresh_list: Vec<u32>,
-    cum: Vec<f64>,
+    /// cost of the tokens before toks[k]; length toks.len() + 1
+    tcum: Vec<f64>,
     costs: Costs,
     /// match tokens by source start: (source start, source end, token start, token end)
     readers: Vec<(u32, u32, u32, u32)>,
@@ -269,53 +268,204 @@ impl State {
             index,
             overlay: HashMap::new(),
             toks,
-            fresh: Vec::new(),
-            fresh_list: Vec::new(),
-            cum: Vec::new(),
+            tcum: Vec::new(),
             costs,
-            readers: Vec::new(),
+            readers: Default::default(),
         };
         st.derive();
         st
     }
-    /// fresh/cum/fresh_list from toks
+    /// token costs and readers from scratch
     fn derive(&mut self) {
-        let n = self.t.len();
-        self.fresh = vec![false; n + 1];
-        self.cum = vec![f64::NAN; n + 1];
-        self.fresh[0] = true;
-        self.fresh[n] = true;
         let mut acc = 0f64;
+        self.tcum = Vec::with_capacity(self.toks.len() + 1);
         for k in &self.toks {
-            let kp = k.pos as usize;
-            self.cum[kp] = acc;
-            acc += self.costs.tok(&self.t, kp, k.len as usize, k.dist as usize);
-            let e = (kp + k.len as usize).min(n);
-            self.cum[e] = acc;
-            if k.len > 1 {
-                self.fresh[e] = true;
-            }
+            self.tcum.push(acc);
+            acc += self.costs.tok(&self.t, k.pos as usize, k.len as usize, k.dist as usize);
         }
-        let mut last = 0f64;
-        for v in self.cum.iter_mut() {
-            if v.is_nan() {
-                *v = last;
-            } else {
-                last = *v;
-            }
-        }
-        self.fresh_list = (0..=n).filter(|&p| self.fresh[p]).map(|p| p as u32).collect();
-        self.readers = self
-            .toks
-            .iter()
-            .filter(|k| k.len > 1)
-            .map(|k| (k.pos - k.dist as u32, k.pos - k.dist as u32 + k.len as u32, k.pos, k.pos + k.len as u32))
-            .collect();
+        self.tcum.push(acc);
+        self.readers = self.toks.iter().filter(|k| k.len > 1).map(reader).collect();
         self.readers.sort_unstable();
     }
+    /// index of the last token starting at or before p
+    fn tok_at(&self, p: usize) -> usize {
+        self.toks.partition_point(|k| (k.pos as usize) <= p).saturating_sub(1)
+    }
+    /// cost of the baseline parse up to p (up to the start of the token containing p)
+    fn cum(&self, p: usize) -> f64 {
+        if p >= self.t.len() {
+            return self.tcum[self.toks.len()];
+        }
+        self.tcum[self.tok_at(p)]
+    }
+    /// the baseline parse is in a fresh state at p (start, end, or right after a match)
+    fn fresh(&self, p: usize) -> bool {
+        if p == 0 || p >= self.t.len() {
+            return true;
+        }
+        let k = self.tok_at(p);
+        self.toks[k].pos as usize == p && k > 0 && self.toks[k - 1].len > 1
+    }
     fn fresh_floor(&self, p: usize) -> usize {
-        let k = self.fresh_list.partition_point(|&x| (x as usize) <= p);
-        self.fresh_list[k - 1] as usize
+        if p >= self.t.len() {
+            return self.t.len();
+        }
+        let mut k = self.tok_at(p);
+        while k > 0 {
+            if self.toks[k - 1].len > 1 {
+                return self.toks[k].pos as usize;
+            }
+            k -= 1;
+        }
+        0
+    }
+    /// Replace the baseline around one accepted rename. `occ`: old occurrences, `newp`: their new text,
+    /// `windows`: the trial's re-parsed windows (old coordinates for s_t/sync_t, new for tokens).
+    fn apply(&mut self, occ: &[(usize, usize)], newp: &[Vec<u8>], windows: &[Window]) -> bool {
+        let same_len = occ.iter().zip(newp).all(|(o, p)| o.1 - o.0 == p.len());
+        // text
+        if same_len {
+            for (o, p) in occ.iter().zip(newp) {
+                self.t[o.0..o.1].copy_from_slice(p);
+            }
+        } else {
+            let mut nt = Vec::with_capacity(self.t.len() + 64);
+            let mut last = 0;
+            for (o, p) in occ.iter().zip(newp) {
+                nt.extend_from_slice(&self.t[last..o.0]);
+                nt.extend_from_slice(p);
+                last = o.1;
+            }
+            nt.extend_from_slice(&self.t[last..]);
+            self.t = nt;
+        }
+        let sh = Shift::new(occ, newp);
+        // tokens and costs: everything before the first window stays; the rest is rebuilt
+        let k0 = match windows.first() {
+            Some(w) => self.toks.partition_point(|t| (t.pos as usize) < w.s_t),
+            None => self.toks.len(),
+        };
+        let old: Vec<Tok> = self.toks.split_off(k0);
+        let oldc: Vec<f64> = self.tcum.split_off(k0);
+        let mut acc = oldc[0];
+        let toks = &mut self.toks;
+        let tc = &mut self.tcum;
+        let mut k = 0;
+        let mut cur = Shift::cursor();
+        let mut kept = |k: usize, toks: &mut Vec<Tok>, tc: &mut Vec<f64>, acc: &mut f64| {
+            let tk = old[k];
+            if same_len {
+                toks.push(tk);
+            } else {
+                // keep copies pointing at the same text: the distance changes when a rename lies between
+                let pos = sh.next(&mut cur, tk.pos as usize) as u32;
+                let dist = if tk.len > 1 {
+                    let src = sh.map(tk.pos as usize - tk.dist as usize) as u32;
+                    (pos - src).clamp(1, u16::MAX as u32) as u16
+                } else {
+                    tk.dist
+                };
+                toks.push(Tok { pos, dist, ..tk });
+            }
+            tc.push(*acc);
+            *acc += oldc[k + 1] - oldc[k];
+        };
+        let mut new_readers = Vec::new();
+        let mut gone_readers = Vec::new();
+        for w in windows {
+            while k < old.len() && (old[k].pos as usize) < w.s_t {
+                kept(k, toks, tc, &mut acc);
+                k += 1;
+            }
+            while k < old.len() && (old[k].pos as usize) < w.sync_t {
+                if old[k].len > 1 {
+                    gone_readers.push(reader(&old[k]));
+                }
+                k += 1;
+            }
+            for tk in &w.toks {
+                toks.push(*tk);
+                tc.push(acc);
+                acc += self.costs.tok(&self.t, tk.pos as usize, tk.len as usize, tk.dist as usize);
+                if tk.len > 1 {
+                    new_readers.push(reader(tk));
+                }
+            }
+        }
+        while k < old.len() {
+            kept(k, toks, tc, &mut acc);
+            k += 1;
+        }
+        tc.push(acc);
+        let rq = Instant::now();
+        // readers: drop those of replaced tokens, move the rest, add the windows' matches
+        new_readers.sort_unstable();
+        gone_readers.sort_unstable();
+        let old_r = std::mem::take(&mut self.readers);
+        let mut rd: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(old_r.len() + new_readers.len());
+        // old readers minus the gone ones (both sorted), merged with the new ones
+        let mut g = 0;
+        let mut j = 0;
+        let m = |x: u32| if same_len { x } else { sh.map(x as usize) as u32 };
+        for r in &old_r {
+            while g < gone_readers.len() && gone_readers[g] < *r {
+                g += 1;
+            }
+            if g < gone_readers.len() && gone_readers[g] == *r {
+                g += 1;
+                continue;
+            }
+            let r2 = if same_len { *r } else { let (s, p) = (m(r.0), m(r.2)); (s, s + (r.1 - r.0), p, p + (r.3 - r.2)) };
+            while same_len && j < new_readers.len() && new_readers[j] < r2 {
+                rd.push(new_readers[j]);
+                j += 1;
+            }
+            rd.push(r2);
+        }
+        rd.extend_from_slice(&new_readers[j..]);
+        if !same_len {
+            rd.sort(); // runs: near linear
+        }
+        self.readers = rd;
+        RT.with(|c| c.set(c.get() + rq.elapsed().as_secs_f64() * 1e3));
+        same_len
+    }
+}
+
+thread_local!(pub static RT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
+fn reader(k: &Tok) -> (u32, u32, u32, u32) {
+    let s = k.pos - k.dist as u32;
+    (s, s + k.len as u32, k.pos, k.pos + k.len as u32)
+}
+
+/// Old text position to new text position after one rename.
+struct Shift {
+    ends: Vec<usize>,
+    acc: Vec<isize>,
+}
+impl Shift {
+    fn new(occ: &[(usize, usize)], newp: &[Vec<u8>]) -> Shift {
+        let mut acc = vec![0isize];
+        let mut d = 0isize;
+        for (o, p) in occ.iter().zip(newp) {
+            d += p.len() as isize - (o.1 - o.0) as isize;
+            acc.push(d);
+        }
+        Shift { ends: occ.iter().map(|o| o.1).collect(), acc }
+    }
+    fn cursor() -> usize {
+        0
+    }
+    /// map for non-decreasing x
+    fn next(&self, k: &mut usize, x: usize) -> usize {
+        while *k < self.ends.len() && self.ends[*k] <= x {
+            *k += 1;
+        }
+        (x as isize + self.acc[*k]) as usize
+    }
+    fn map(&self, x: usize) -> usize {
+        let k = self.ends.partition_point(|&e| e <= x);
+        (x as isize + self.acc[k]) as usize
     }
 }
 
@@ -552,7 +702,7 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             if pb < need + MINW {
                 return false;
             }
-            if st.fresh[pt] || pb > need + MAXW {
+            if st.fresh(pt) || pb > need + MAXW {
                 sync_t = pt;
                 return true;
             }
@@ -562,7 +712,7 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
         if sync_t == usize::MAX {
             sync_t = b2t(endb).unwrap_or(n).min(n);
         }
-        delta += cost - (st.cum[sync_t] - st.cum[s_t]);
+        delta += cost - (st.cum(sync_t) - st.cum(s_t));
         if keep {
             windows.push(Window { s_t, sync_t, toks: toks.iter().map(|k| Tok { pos: k.pos + lo as u32, ..*k }).collect() });
         }
@@ -646,6 +796,8 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
     let ztail = (opts.tail as f64 * ratio).ceil() as usize;
     let mut zdict = Vec::new();
     let mut acc_ms = 0f64;
+    let mut prof = [0f64; 8];
+    let check = std::env::var("SHIBOMI_CHECK").is_ok();
     while passes < opts.max_passes {
         passes += 1;
         let mut st = State::new(emit(a, &names), None);
@@ -723,42 +875,14 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             let newp = pieces_for(a, i, &new);
             let ta = Instant::now();
             let tr = trial(&st, occ, &newp, true);
-            let same_len = occ.iter().zip(&newp).all(|(o, p)| o.1 - o.0 == p.len());
+            prof[7] += ta.elapsed().as_secs_f64() * 1e3;
             names[i] = new;
-            // splice the baseline: windows' tokens replace [s_t, sync_t)
-            // token positions before the k-th occurrence shift by the length change of the occurrences before it
-            let mut oi = 0usize;
-            let mut d: isize = 0;
-            let mut shift = |x: usize| -> usize {
-                while oi < occ.len() && occ[oi].1 <= x {
-                    d += newp[oi].len() as isize - (occ[oi].1 - occ[oi].0) as isize;
-                    oi += 1;
-                }
-                (x as isize + d) as usize
-            };
-            let mut nt: Vec<Tok> = Vec::with_capacity(st.toks.len() + 64);
-            let mut k = 0;
-            for w in &tr.windows {
-                while k < st.toks.len() && (st.toks[k].pos as usize) < w.s_t {
-                    let tk = st.toks[k];
-                    nt.push(Tok { pos: shift(tk.pos as usize) as u32, ..tk });
-                    k += 1;
-                }
-                while k < st.toks.len() && (st.toks[k].pos as usize) < w.sync_t {
-                    k += 1;
-                }
-                nt.extend_from_slice(&w.toks);
-            }
-            while k < st.toks.len() {
-                let tk = st.toks[k];
-                nt.push(Tok { pos: shift(tk.pos as usize) as u32, ..tk });
-                k += 1;
-            }
+            let q0 = Instant::now();
+            let same_len = st.apply(occ, &newp, &tr.windows);
+            prof[0] += q0.elapsed().as_secs_f64() * 1e3;
+            let q1 = Instant::now();
             if same_len {
-                for (o, p) in occ.iter().zip(&newp) {
-                    st.t[o.0..o.1].copy_from_slice(p);
-                }
-                for o in occ.iter() {
+                for o in opos[i].iter() {
                     for q in o.0.saturating_sub(2)..o.1 {
                         if q + 2 < st.t.len() {
                             let h = h3(&st.t, q);
@@ -769,21 +893,39 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
                     }
                 }
                 since_rebuild += 1;
-                st.toks = nt;
-                st.derive();
                 if since_rebuild >= 256 {
                     st.index = Index::build(&st.t);
                     st.overlay.clear();
                     since_rebuild = 0;
                 }
             } else {
-                st.t = emit(a, &names);
                 st.index = Index::build(&st.t);
                 st.overlay.clear();
                 since_rebuild = 0;
-                st.toks = nt;
-                st.derive();
-                opos = occ_positions(a, &names);
+                let sh = Shift::new(&opos[i], &newp);
+                let mine: Vec<(usize, usize)> =
+                    opos[i].iter().zip(&newp).map(|(o, p)| { let s0 = sh.map(o.0); (s0, s0 + p.len()) }).collect();
+                for (j, v) in opos.iter_mut().enumerate() {
+                    if j != i {
+                        for o in v.iter_mut() {
+                            *o = (sh.map(o.0), sh.map(o.1));
+                        }
+                    }
+                }
+                opos[i] = mine;
+                prof[4] += 1.0;
+            }
+            prof[1] += q1.elapsed().as_secs_f64() * 1e3;
+            if check {
+                assert!(st.t == emit(a, &names), "text drift");
+                assert!(opos == occ_positions(a, &names), "occurrence drift");
+                let mut r2: Vec<_> = st.toks.iter().filter(|k| k.len > 1).map(reader).collect();
+                r2.sort_unstable();
+                if r2 != st.readers {
+                    let extra: Vec<_> = st.readers.iter().filter(|r| r2.binary_search(r).is_err()).take(5).collect();
+                    let missing: Vec<_> = r2.iter().filter(|r| st.readers.binary_search(r).is_err()).take(5).collect();
+                    panic!("readers drift {} vs {} extra {:?} missing {:?} same_len {}", st.readers.len(), r2.len(), extra, missing, same_len);
+                }
             }
             acc_ms += ta.elapsed().as_secs_f64() * 1000.0;
         }
@@ -793,7 +935,8 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             best_names = names.clone();
         }
         if std::env::var("SHIBOMI_PROF").is_ok() {
-            eprintln!("pass {passes}: accept {acc_ms:.0} ms of {} ms", t0.elapsed().as_millis());
+            eprintln!("readers {:.0} ms, n_readers {} ntoks {}", RT.with(|c| c.get()), st.readers.len(), st.toks.len());
+            eprintln!("pass {passes}: accept {acc_ms:.0} ms of {} ms; prof {:?}", t0.elapsed().as_millis(), prof);
         }
         pass_log.push((passes, now, changed, t0.elapsed().as_millis()));
         if changed == 0 {

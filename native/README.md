@@ -73,21 +73,24 @@ Environment knobs: `SHIBOMI_MINW` (8), `SHIBOMI_MAXW` (4096), `SHIBOMI_READERS` 
 `SHIBOMI_TOPK` (0; with k > 0 the model ranks candidates and real zlib checks the current name and the top k),
 `SHIBOMI_PROF` (print time spent updating the baseline after a rename).
 
-4 passes, 2 starts, 4 cores, `--source-type module`; saving relative to the zlib estimator, Node gzip, all outputs verified:
+4 passes, 2 starts, 4 cores, `--source-type module`; saving relative to the zlib estimator, Node gzip, all outputs
+verified. After an accepted rename the baseline is patched where the windows changed (tokens, costs, the list of
+matches by source position, occurrence positions shift); only the 3-byte index is rebuilt when a name's length
+changes. `SHIBOMI_CHECK=1` checks the patched state against a full rebuild after every rename.
 
 | bundle | zlib | model | model + zlib check of top 1 |
 | --- | --- | --- | --- |
-| rk-counter | 2.0 s, −259 B | 0.5 s, 84% | 0.9 s, 98% |
-| rk-ssr | 1.2 s, −214 B | 0.3 s, 67% | 0.6 s, 107% |
-| rk-all | 8.9 s, −891 B | 1.4 s, 88% | 2.8 s, 100% |
-| preact | 0.8 s, −149 B | 0.2 s, 60% | 0.4 s, 109% |
-| lodash | 19.6 s, −314 B | 3.9 s, 52% | 8.2 s, 108% |
-| vue | 26.1 s, −2447 B | 5.0 s, 82% | 10.7 s, 91% |
-| react | 40.2 s, −2034 B | 7.9 s, 40% | 14.7 s, 77% |
-| zod | 17.5 s, −2081 B | 8.0 s, 42% | 10.3 s, 85% |
-| d3 | 46.2 s, −4297 B | 18.2 s, 53% | 24.4 s, 82% |
-| three | 34.7 s, −7072 B | 33.4 s, 72% | 45.1 s, 94% |
+| rk-counter | 2.0 s, −259 B | 0.4 s, 84% | 0.8 s, 100% |
+| rk-ssr | 1.2 s, −214 B | 0.2 s, 67% | 0.5 s, 101% |
+| rk-all | 8.9 s, −891 B | 1.0 s, 88% | 2.6 s, 100% |
+| preact | 0.8 s, −149 B | 0.2 s, 60% | 0.5 s, 120% |
+| lodash | 19.6 s, −314 B | 2.6 s, 68% | 7.6 s, 123% |
+| vue | 26.1 s, −2447 B | 2.6 s, 81% | 8.8 s, 93% |
+| react | 40.2 s, −2034 B | 3.3 s, 36% | 12.7 s, 80% |
+| zod | 17.5 s, −2081 B | 3.7 s, 43% | 7.8 s, 83% |
+| d3 | 46.2 s, −4297 B | 6.6 s, 57% | 16.8 s, 84% |
+| three | 34.7 s, −7072 B | 8.8 s, 72% | 19.7 s, 92% |
 
-Most of the model's time (55% on rk-all, 70% on react, 90% on three) goes to updating the baseline after an
-accepted rename, which is O(file) each time (token splice, prefix costs, full index rebuild when the length
-changes). The estimates themselves are cheap.
+Before the patching (rebuilding tokens, costs and the match list over the whole file after every rename), the
+model took 7.9 s on react and 33.4 s on three. With the zlib check, most of the remaining time is the zlib runs.
+The model alone still loses much of the saving on some large files (react, zod); why is not known yet.
