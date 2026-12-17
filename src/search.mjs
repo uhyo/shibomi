@@ -50,12 +50,16 @@ export function search(A, start, opts = {}) {
   }
   const span = bindings.map((b) => { let lo = Infinity, hi = -1; for (const x of b.ids) { if (x.start < lo) lo = x.start; if (x.end > hi) hi = x.end } return [lo, hi] })
   const ratio = code.length / Math.max(1, emit(A, names).length)
-  const dlevel = target === 'brotli' ? 9 : level
+  const dlevel = opts.estimateLevel ?? (target === 'brotli' ? 9 : level), dictSize = opts.dictionarySize ?? 32768
+  // The dictionary is the output before the binding's first use, so it does not depend on the binding's own name:
+  // build it once per binding, not once per candidate.
+  let dictFor = -1, dictBuf = null
   const estimate = (i) => {
     const [s0, s1] = span[i]
-    const dict = render(Math.max(0, s0 - Math.ceil(40000 * ratio)), s0).slice(-32768)
+    if (dictFor !== i) { dictBuf = Buffer.from(render(Math.max(0, s0 - Math.ceil((dictSize + 8000) * ratio)), s0).slice(-dictSize)); dictFor = i }
+    const dict = dictBuf
     const body = render(s0, Math.min(code.length, s1 + Math.ceil(tail * ratio)))
-    return deflateRawSync(body, { dictionary: Buffer.from(dict), level: dlevel }).length
+    return deflateRawSync(body, { dictionary: dict, level: dlevel }).length
   }
   const whole = () => compressedSize(emit(A, names), { target, level })
   const initial = whole()

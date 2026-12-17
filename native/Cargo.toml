@@ -1,0 +1,19 @@
+[package]
+name = "shibomi-native"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Native (Rust, oxc) prototype of shibomi's compression-guided renaming"
+
+[dependencies]
+oxc_allocator = "0.163.0"
+oxc_ast = "0.163.0"
+oxc_parser = "0.163.0"
+oxc_semantic = "0.163.0"
+oxc_span = "0.163.0"
+oxc_syntax = "0.163.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib"] }
+rayon = "1.12"
+
+[profile.release]
+debug = 1

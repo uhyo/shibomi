@@ -70,6 +70,7 @@ source can see the new names.
    cheaper than compressing the whole file. The best-scoring name is kept.
 4. After each pass, the whole file is compressed with the real target and the best whole-file result is remembered.
    Passes repeat until `--passes` or nothing changes.
+5. Each start runs in its own worker thread; the output does not depend on whether they run in parallel.
 
 ## Results
 
