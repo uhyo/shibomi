@@ -138,6 +138,14 @@ impl Costs {
         }
         Costs { lit, len, dist }
     }
+    /// a match whose distance went out of range is priced as literals
+    fn tok_any(&self, b: &[u8], pos: usize, len: usize, dist: isize) -> f64 {
+        if len > 1 && (dist <= 0 || dist as usize > MAX_DIST) {
+            (pos..pos + len).map(|q| self.lit[b[q] as usize] as f64).sum()
+        } else {
+            self.tok(b, pos, len, dist as usize)
+        }
+    }
     #[inline]
     fn tok(&self, b: &[u8], pos: usize, len: usize, dist: usize) -> f64 {
         if len == 1 {
@@ -322,6 +330,13 @@ impl State {
     /// Replace the baseline around one accepted rename. `occ`: old occurrences, `newp`: their new text,
     /// `windows`: the trial's re-parsed windows (old coordinates for s_t/sync_t, new for tokens).
     fn apply(&mut self, occ: &[(usize, usize)], newp: &[Vec<u8>], windows: &[Window]) -> bool {
+        self.apply_impl(occ, newp, windows, false)
+    }
+    /// apply, re-pricing kept matches whose distance changed
+    fn apply_exact(&mut self, occ: &[(usize, usize)], newp: &[Vec<u8>], windows: &[Window]) -> bool {
+        self.apply_impl(occ, newp, windows, true)
+    }
+    fn apply_impl(&mut self, occ: &[(usize, usize)], newp: &[Vec<u8>], windows: &[Window], exact: bool) -> bool {
         let same_len = occ.iter().zip(newp).all(|(o, p)| o.1 - o.0 == p.len());
         // text
         if same_len {
@@ -350,6 +365,8 @@ impl State {
         let mut acc = oldc[0];
         let toks = &mut self.toks;
         let tc = &mut self.tcum;
+        let costs = &self.costs;
+        let nt_ref: &[u8] = &self.t;
         let mut k = 0;
         let mut cur = Shift::cursor();
         let mut kept = |k: usize, toks: &mut Vec<Tok>, tc: &mut Vec<f64>, acc: &mut f64| {
@@ -366,6 +383,13 @@ impl State {
                     tk.dist
                 };
                 toks.push(Tok { pos, dist, ..tk });
+                if exact && tk.len > 1 && dist != tk.dist {
+                    let src = sh.map(tk.pos as usize - tk.dist as usize) as i64;
+                    let nd = pos as i64 - src;
+                    tc.push(*acc);
+                    *acc += costs.tok_any(nt_ref, pos as usize, tk.len as usize, nd as isize);
+                    return;
+                }
             }
             tc.push(*acc);
             *acc += oldc[k + 1] - oldc[k];
@@ -479,6 +503,51 @@ struct Window {
 struct Trial {
     delta: f64,
     windows: Vec<Window>,
+    /// re-parsed spans in old coordinates
+    spans: Vec<(usize, usize)>,
+}
+
+/// A trial for edits that change lengths a lot (moving a function): besides the re-parsed windows, price the
+/// distance change of every kept match that crosses an edit.
+fn move_trial(st: &State, occ: &[(usize, usize)], pieces: &[Vec<u8>], keep: bool, extra: &[(usize, usize)]) -> Trial {
+    let mut tr = trial_ex(st, occ, pieces, keep, extra);
+    let sh = Shift::new(occ, pieces);
+    let mut ranges: Vec<(usize, usize)> = occ.iter().map(|o| (o.0, (o.1 + MAX_DIST).min(st.t.len()))).collect();
+    ranges.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for r in ranges {
+        match merged.last_mut() {
+            Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
+            _ => merged.push(r),
+        }
+    }
+    let in_span = |x: usize| {
+        let k = tr.spans.partition_point(|s| s.1 <= x);
+        k < tr.spans.len() && tr.spans[k].0 <= x
+    };
+    let mut d = 0f64;
+    for (lo, hi) in merged {
+        let k0 = st.toks.partition_point(|k| (k.pos as usize) < lo);
+        for k in &st.toks[k0..] {
+            let pos = k.pos as usize;
+            if pos >= hi {
+                break;
+            }
+            if k.len < 2 || in_span(pos) {
+                continue;
+            }
+            let src = pos - k.dist as usize;
+            let nd = sh.map(pos) as isize - sh.map(src) as isize;
+            if nd == k.dist as isize {
+                continue;
+            }
+            let old = st.costs.tok_any(&st.t, pos, k.len as usize, k.dist as isize);
+            let new = st.costs.tok_any(&st.t, pos, k.len as usize, nd);
+            d += new - old;
+        }
+    }
+    tr.delta += d;
+    tr
 }
 
 fn env(k: &str, d: usize) -> usize {
@@ -492,10 +561,14 @@ fn params() -> (usize, usize, usize, usize) {
     })
 }
 
-/// `occ`: the binding's occurrences in the current text (start, end), sorted; `new_pieces`: the candidate's text there.
-#[allow(non_snake_case)]
 thread_local!(static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// `occ`: the binding's occurrences in the current text (start, end), sorted; `new_pieces`: the candidate's text there.
 fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool) -> Trial {
+    trial_ex(st, occ, new_pieces, keep, &[])
+}
+/// `extra`: more spans (old coordinates, outside every occurrence) to re-parse
+#[allow(non_snake_case)]
+fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool, extra: &[(usize, usize)]) -> Trial {
     let (mut MINW, mut MAXW, READERS, PARTNERS) = params();
     if WIDE.with(|w| w.get()) {
         MINW = 1 << 28;
@@ -550,6 +623,11 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             }
         }
     }
+    for &(x, y) in extra {
+        if !inside(x, y) {
+            hot.push((x, y, None));
+        }
+    }
     hot.sort_by_key(|h| (h.0, h.1));
     let max_end = hot.iter().map(|h| h.1).max().unwrap();
     let hi = (max_end + MAXW + 2 * MAX_MATCH).min(n);
@@ -578,7 +656,7 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             return Some(x - lo);
         }
         let (a, e) = occ[k - 1];
-        if x == a {
+        if x == a && a < e {
             return Some(occ_b[k - 1].0);
         }
         if x < e {
@@ -693,13 +771,19 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
         .collect();
     let mut delta = 0f64;
     let mut windows = Vec::new();
+    let mut spans = Vec::new();
     let mut m = 0usize;
     let mut toks = Vec::new();
     let nh = hb.len();
     let wstart = |k: usize| st.fresh_floor(hb[k].0);
     while m < nh {
         let s_t = wstart(m);
-        let Some(s_b) = t2b(s_t) else { break };
+        // a window starting where text is inserted starts before the insertion
+        let ins = occ[..m_in].partition_point(|o| o.0 < s_t);
+        let s_b = if ins < m_in && occ[ins].0 == s_t { occ_b[ins].0 } else {
+            let Some(x) = t2b(s_t) else { break };
+            x
+        };
         toks.clear();
         let mut mm = m;
         let mut need = hb[m].2;
@@ -724,6 +808,7 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             sync_t = b2t(endb).unwrap_or(n).min(n);
         }
         delta += cost - (st.cum(sync_t) - st.cum(s_t));
+        spans.push((s_t, sync_t));
         if keep {
             windows.push(Window { s_t, sync_t, toks: toks.iter().map(|k| Tok { pos: k.pos + lo as u32, ..*k }).collect() });
         }
@@ -732,7 +817,7 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             m += 1;
         }
     }
-    Trial { delta, windows }
+    Trial { delta, windows, spans }
 }
 
 fn occ_positions(a: &Analysis, names: &[String]) -> Vec<Vec<(usize, usize)>> {
@@ -1021,4 +1106,285 @@ fn diag(a: &Analysis, names: &[String], st: &State, opos: &[Vec<(usize, usize)>]
         }
     }
     std::fs::write(std::env::var("SHIBOMI_DIAG_OUT").unwrap_or("/tmp/diag.tsv".into()), out).unwrap();
+}
+
+
+/// Statement lists whose movable items (function declarations) may be put in any order.
+/// `items[k]` = (start, end, movable): consecutive spans that cover the list; each item owns the separator after it.
+pub struct ShapeList {
+    pub items: Vec<(usize, usize, bool)>,
+}
+
+pub struct ShapeResult {
+    pub choices: Vec<usize>,
+    /// final order of every list, as indices into its items
+    pub orders: Vec<Vec<usize>>,
+    pub initial: usize,
+    pub size: usize,
+    pub passes: usize,
+    pub tries: usize,
+    pub moves: usize,
+    pub changed: usize,
+    pub ms: u128,
+    pub pass_log: Vec<(usize, usize, usize, usize, u128)>,
+}
+
+const SIG: usize = 32;
+
+fn signature(t: &[u8]) -> [u32; SIG] {
+    let mut sig = [u32::MAX; SIG];
+    if t.len() < 4 {
+        return sig;
+    }
+    for p in 0..t.len() - 3 {
+        let g = u32::from_le_bytes([t[p], t[p + 1], t[p + 2], t[p + 3]]);
+        let mut x = g.wrapping_mul(0x9E37_79B1);
+        for (k, s) in sig.iter_mut().enumerate() {
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x2C1B_3C6D ^ (k as u32).wrapping_mul(0x297A_2D39));
+            x ^= x >> 12;
+            if x < *s {
+                *s = x;
+            }
+        }
+    }
+    sig
+}
+
+pub struct ShapeOpts {
+    pub max_passes: usize,
+    pub level: u32,
+    pub parallel: bool,
+    /// most similar functions to try a function next to
+    pub neighbors: usize,
+    /// price a move by re-parsing the whole moved region (slow, for comparison)
+    pub whole: bool,
+}
+
+/// Search site choices and function orders together. Each pass first tries to move every movable item next to its
+/// most similar items (by MinHash of 4-grams), keeping a move when the cost model prices it lower, then picks
+/// site alternatives as search_choices does. The whole file is compressed after every pass; the best pass wins.
+pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: &[ShapeList], opts: &ShapeOpts) -> ShapeResult {
+    let t0 = Instant::now();
+    let orig: Vec<Vec<u8>> = sites.iter().map(|s| text[s.0..s.1].to_vec()).collect();
+    let mut spos: Vec<usize> = sites.iter().map(|s| s.0).collect();
+    let mut choices = vec![0usize; sites.len()];
+    // items: (list, index in list, current start, length)
+    let mut ipos: Vec<Vec<usize>> = lists.iter().map(|l| l.items.iter().map(|i| i.0).collect()).collect();
+    let ilen: Vec<Vec<usize>> = lists.iter().map(|l| l.items.iter().map(|i| i.1 - i.0).collect()).collect();
+    let sigs: Vec<Vec<[u32; SIG]>> = lists
+        .iter()
+        .map(|l| l.items.iter().map(|i| if i.2 { signature(&text[i.0..i.1]) } else { [u32::MAX; SIG] }).collect())
+        .collect();
+    // neighbours by similarity, fixed for the run
+    let neigh: Vec<Vec<Vec<usize>>> = lists
+        .iter()
+        .enumerate()
+        .map(|(li, l)| {
+            let mov: Vec<usize> = (0..l.items.len()).filter(|&k| l.items[k].2).collect();
+            (0..l.items.len())
+                .map(|k| {
+                    if !l.items[k].2 {
+                        return Vec::new();
+                    }
+                    let mut sc: Vec<(usize, usize)> = mov
+                        .iter()
+                        .filter(|&&j| j != k)
+                        .map(|&j| (sigs[li][k].iter().zip(&sigs[li][j]).filter(|(a, b)| a == b && **a != u32::MAX).count(), j))
+                        .collect();
+                    sc.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.abs_diff(k).cmp(&y.1.abs_diff(k))));
+                    sc.into_iter().take(opts.neighbors).filter(|x| x.0 > 0).map(|x| x.1).collect()
+                })
+                .collect()
+        })
+        .collect();
+    let initial = gzip_size(text, opts.level);
+    let mut best = initial;
+    let snapshot = |ipos: &Vec<Vec<usize>>| -> Vec<Vec<usize>> {
+        ipos.iter()
+            .map(|v| {
+                let mut o: Vec<usize> = (0..v.len()).collect();
+                o.sort_by_key(|&k| v[k]);
+                o
+            })
+            .collect()
+    };
+    let mut best_state = (choices.clone(), snapshot(&ipos));
+    let mut st = State::new(text.to_vec(), None);
+    let (mut tries, mut passes, mut moves_total, mut changed_total) = (0usize, 0usize, 0usize, 0usize);
+    let mut pass_log = Vec::new();
+    let piece = |i: usize, k: usize| -> &[u8] { if k == 0 { &orig[i] } else { &sites[i].2[k - 1] } };
+    while passes < opts.max_passes {
+        passes += 1;
+        if passes > 1 {
+            st = State::new(st.t.clone(), None);
+        }
+        // 1. moves
+        let mut moves = 0;
+        for li in 0..lists.len() {
+            for f in 0..lists[li].items.len() {
+                if neigh[li][f].is_empty() {
+                    continue;
+                }
+                let (fs, fl) = (ipos[li][f], ilen[li][f]);
+                let fe = fs + fl;
+                let mut regions: Vec<(usize, usize, usize)> = Vec::new(); // (a, m, c): new = t[m..c] + t[a..m]
+                let mut extras: Vec<(usize, usize)> = Vec::new(); // a neighbour that will follow f, to re-parse
+                for &j in &neigh[li][f] {
+                    let (js, je) = (ipos[li][j], ipos[li][j] + ilen[li][j]);
+                    for (tp, ex) in [(js, (js, je.min(js + 8192))), (je, (je, (je + fl.min(4096)).min(st.t.len())))] {
+                        let r = if tp > fe { (fs, fe, tp) } else if tp < fs { (tp, fs, fe) } else { continue };
+                        if !regions.contains(&r) {
+                            regions.push(r);
+                            extras.push(ex);
+                        }
+                    }
+                }
+                if regions.is_empty() {
+                    continue;
+                }
+                tries += regions.len();
+                let rot = |&(a, m, c): &(usize, usize, usize)| -> Vec<u8> {
+                    let mut v = Vec::with_capacity(c - a);
+                    v.extend_from_slice(&st.t[m..c]);
+                    v.extend_from_slice(&st.t[a..m]);
+                    v
+                };
+                // a rotation moves the shorter part: delete it at its place and insert it at the other end
+                let edit = |&(a, m, c): &(usize, usize, usize)| -> (Vec<(usize, usize)>, Vec<Vec<u8>>) {
+                    if !opts.whole && m - a <= c - m {
+                        (vec![(a, m), (c, c)], vec![Vec::new(), st.t[a..m].to_vec()])
+                    } else if !opts.whole {
+                        (vec![(a, a), (m, c)], vec![st.t[m..c].to_vec(), Vec::new()])
+                    } else {
+                        (vec![(a, c)], vec![rot(&(a, m, c))])
+                    }
+                };
+                let movew = env("SHIBOMI_MOVEW", 1024);
+                let ex_of = |q: usize| -> Vec<(usize, usize)> {
+                    let mut v = Vec::new();
+                    if extras[q].1 > extras[q].0 {
+                        v.push(extras[q]);
+                    }
+                    if movew > 0 {
+                        let (a, m, c) = regions[q];
+                        let n = st.t.len();
+                        // text right after each edit point, where match distances change the most
+                        if m - a <= c - m {
+                            v.push((m, (m + movew).min(n)));
+                            v.push((c, (c + movew).min(n)));
+                        } else {
+                            v.push((a, (a + movew).min(m)));
+                            v.push((c, (c + movew).min(n)));
+                        }
+                    }
+                    v.retain(|x| x.1 > x.0);
+                    v
+                };
+                let est = |q: usize| {
+                    let r = &regions[q];
+                    let (o, p) = edit(r);
+                    if opts.whole { trial(&st, &o, &p, false).delta } else { move_trial(&st, &o, &p, false, &ex_of(q)).delta }
+                };
+                let ds: Vec<f64> = if opts.parallel { (0..regions.len()).into_par_iter().map(est).collect() } else { (0..regions.len()).map(est).collect() };
+                let mut bk = usize::MAX;
+                let mut bd = -1e-9;
+                for (q, &d) in ds.iter().enumerate() {
+                    if d < bd {
+                        bd = d;
+                        bk = q;
+                    }
+                }
+                if bk == usize::MAX {
+                    continue;
+                }
+                let (a, m, c) = regions[bk];
+                let (o, newp) = edit(&regions[bk]);
+                let tr = trial_ex(&st, &o, &newp, true, &ex_of(bk));
+                st.apply_exact(&o, &newp, &tr.windows);
+                st.index = Index::build(&st.t);
+                st.overlay.clear();
+                let map = |x: usize| if x >= a && x < m { x + (c - m) } else if x >= m && x < c { x - (m - a) } else { x };
+                for v in ipos.iter_mut() {
+                    for x in v.iter_mut() {
+                        *x = map(*x);
+                    }
+                }
+                for x in spos.iter_mut() {
+                    *x = map(*x);
+                }
+                moves += 1;
+            }
+        }
+        // 2. sites
+        let mut changed = 0;
+        let mut order: Vec<usize> = (0..sites.len()).collect();
+        order.sort_by_key(|&i| spos[i]);
+        let mut since_rebuild = 0;
+        for i in order {
+            let s0 = spos[i];
+            let occ = [(s0, s0 + orig[i].len())];
+            let cands: Vec<usize> = (0..=sites[i].2.len()).filter(|&k| k != choices[i]).collect();
+            if cands.is_empty() {
+                continue;
+            }
+            tries += cands.len();
+            let est = |&k: &usize| trial(&st, &occ, &[piece(i, k).to_vec()], false).delta;
+            let ds: Vec<f64> = if opts.parallel && cands.len() > 2 { cands.par_iter().map(est).collect() } else { cands.iter().map(est).collect() };
+            let mut bk = usize::MAX;
+            let mut bd = -1e-9;
+            for (q, &d) in ds.iter().enumerate() {
+                if d < bd {
+                    bd = d;
+                    bk = q;
+                }
+            }
+            if bk == usize::MAX {
+                continue;
+            }
+            let k = cands[bk];
+            let newp = vec![piece(i, k).to_vec()];
+            let tr = trial(&st, &occ, &newp, true);
+            st.apply(&occ, &newp, &tr.windows);
+            for q in occ[0].0.saturating_sub(2)..occ[0].1 {
+                if q + 2 < st.t.len() {
+                    let h = h3(&st.t, q);
+                    let l = st.overlay.entry(h).or_default();
+                    let at = l.partition_point(|&x| (x as usize) < q);
+                    l.insert(at, q as u32);
+                }
+            }
+            since_rebuild += 1;
+            if since_rebuild >= 256 {
+                st.index = Index::build(&st.t);
+                st.overlay.clear();
+                since_rebuild = 0;
+            }
+            choices[i] = k;
+            changed += 1;
+        }
+        moves_total += moves;
+        changed_total += changed;
+        let now = gzip_size(&st.t, opts.level);
+        if now < best {
+            best = now;
+            best_state = (choices.clone(), snapshot(&ipos));
+        }
+        pass_log.push((passes, now, moves, changed, t0.elapsed().as_millis()));
+        if moves == 0 && changed == 0 {
+            break;
+        }
+    }
+    ShapeResult {
+        choices: best_state.0,
+        orders: best_state.1,
+        initial,
+        size: best,
+        passes,
+        tries,
+        moves: moves_total,
+        changed: changed_total,
+        ms: t0.elapsed().as_millis(),
+        pass_log,
+    }
 }

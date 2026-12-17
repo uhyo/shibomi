@@ -1,12 +1,78 @@
-import { analyze, emit, edits } from './analyze.mjs'
+import { analyze, emit, edits, isModuleSource } from './analyze.mjs'
 import { search, frequencyNames, compressedSize } from './search.mjs'
-import { sameProgram } from './verify.mjs'
-import { renameSourceMap, identityMap } from './sourcemap.mjs'
-import { nativeNames } from './native.mjs'
+import { sameProgram, sameShape } from './verify.mjs'
+import { renameSourceMap, identityMap, shapeSourceMap } from './sourcemap.mjs'
+import { nativeNames, nativeShape } from './native.mjs'
+import { findSites, findLists, applyShape, SHAPE_KINDS } from './shape.mjs'
+import { parse } from '@babel/parser'
 import { Worker } from 'node:worker_threads'
 import { availableParallelism } from 'node:os'
 
-export { analyze, emit, edits, search, frequencyNames, compressedSize, sameProgram, renameSourceMap, identityMap }
+export { analyze, emit, edits, search, frequencyNames, compressedSize, sameProgram, sameShape, renameSourceMap, identityMap, shapeSourceMap, findSites, findLists, applyShape, SHAPE_KINDS }
+
+/** Shape kinds used when `shape: true`. `quote` is left out: in tests it never made a file smaller. */
+export const DEFAULT_SHAPE = ['order', 'eq', 'const', 'chain', 'branch']
+
+const resolveSourceType = (code, sourceType) => sourceType && sourceType !== 'auto' ? sourceType
+  : isModuleSource(parse(code, { sourceType: 'unambiguous', errorRecovery: false })) ? 'module' : 'script'
+
+/**
+ * Write `code` in another shape that means the same and compresses smaller: put function declarations in another
+ * order and pick among same-length spellings of some expressions (see src/shape.mjs). Needs the native build.
+ * options: native (path of shibomi-native, required), kinds (default DEFAULT_SHAPE), sourceType, maxPasses
+ * (default 6), verify (default true), given ({ choices, orders } from an earlier run: skip the search),
+ * sourceMap / inputSourceMap / file / source as in rename.
+ * Returns { code, map, choices, orders, segments, report }. If the result fails the check or is not smaller, the
+ * input comes back unchanged (report.kept says why).
+ */
+export async function shape(code, options = {}) {
+  const kinds = options.kinds ?? DEFAULT_SHAPE
+  for (const k of kinds) if (!SHAPE_KINDS.includes(k)) throw new Error(`unknown shape kind "${k}"`)
+  const sourceType = resolveSourceType(code, options.sourceType)
+  const level = options.level ?? 6
+  const verify = options.verify ?? true
+  const t0 = Date.now()
+  const sites = findSites(code, { sourceType, kinds })
+  const lists = kinds.includes('order') ? findLists(code, { sourceType }) : []
+  const report = { kinds, sites: sites.length, lists: lists.length, input: compressedSize(code, { level }) }
+  const wantMap = options.sourceMap || options.inputSourceMap != null
+  const unchanged = (why) => {
+    report.output = report.input; report.kept = why; report.ms = Date.now() - t0
+    const map = !wantMap ? undefined : options.inputSourceMap != null ? (typeof options.inputSourceMap === 'string' ? JSON.parse(options.inputSourceMap) : options.inputSourceMap)
+      : identityMap(code, { sourceType, source: options.source })
+    return { code, map, choices: sites.map(() => 0), orders: lists.map((l) => l.items.map((_, k) => k)), segments: [[0, 0, code.length]], report }
+  }
+  if (!sites.length && !lists.length) return unchanged('nothing to change')
+  let choices, orders
+  const given = options.given
+  if (given && Array.isArray(given.choices) && given.choices.length === sites.length && Array.isArray(given.orders) && given.orders.length === lists.length) {
+    ({ choices, orders } = given)
+    report.given = true
+  } else {
+    if (!options.native) throw new Error('shape needs the native build (option native)')
+    const r = await nativeShape(options.native, code, sites, lists, { maxPasses: options.maxPasses ?? 6, threads: options.threads })
+    choices = r.choices; orders = r.orders
+    report.search = { ms: r.ms, passes: r.report.passes, moves: r.report.moves, changed: r.report.changed }
+  }
+  // the orders must be permutations that keep every fixed item in place
+  for (const [j, l] of lists.entries()) {
+    const o = orders[j]
+    if (!Array.isArray(o) || o.length !== l.items.length || new Set(o).size !== o.length || o.some((k) => !(k >= 0 && k < o.length))) return unchanged('bad order')
+    const fixed = o.filter((k) => !l.items[k].movable)
+    if (fixed.some((k, i) => i > 0 && k < fixed[i - 1])) return unchanged('bad order')
+  }
+  if (choices.some((k, i) => !(Number.isInteger(k) && k >= 0 && k <= sites[i].alts.length))) return unchanged('bad choice')
+  const { code: out, segments } = applyShape(code, sites, lists, choices, orders)
+  if (out === code) return unchanged('no change found')
+  if (verify) { let ok; try { ok = sameShape(code, out, sourceType) } catch { ok = false } if (!ok) return unchanged('failed the check') }
+  const size = compressedSize(out, { level })
+  if (size >= report.input) return unchanged('not smaller')
+  report.output = size; report.ms = Date.now() - t0
+  report.moved = orders.reduce((a, o) => a + o.filter((k, i) => k !== i).length, 0)
+  report.changed = choices.filter((k) => k > 0).length
+  const map = wantMap ? shapeSourceMap(code, out, segments, { inputMap: options.inputSourceMap, sourceType, file: options.file, source: options.source }) : undefined
+  return { code: out, map, choices, orders, segments, report }
+}
 
 async function terserCode(code, sourceType) {
   let terser
@@ -22,10 +88,24 @@ async function terserCode(code, sourceType) {
  * native (path of the shibomi-native executable: search in Rust; gzip only, no `seconds` or `terser` start),
  * sourceMap (true: also return `map`), inputSourceMap (the map of `code`, object or JSON string; implies sourceMap),
  * file (the `file` field of the returned map), source (the `sources` entry of the returned map when there is no
- * input map), names (skip the search and use these names, one per binding of `analyze(code)`, after checking them).
- * Returns { code, map, names, report }.
+ * input map), names (skip the search and use these names, one per binding of `analyze(code)`, after checking them),
+ * shape (true or a list of kinds: run shape() first; needs native), shapePasses, shapeChoices (the `shape` of an
+ * earlier result: skip the shape search). Names then refer to the shaped code.
+ * Returns { code, map, names, shape, report }; report.input is the size before shaping, report.shape the shape step.
  */
 export async function rename(code, options = {}) {
+  if (options.shape) {
+    // Shape first, then rename the shaped code; each step has its own check, and the maps are chained.
+    const kinds = options.shape === true ? DEFAULT_SHAPE : options.shape
+    const wantMap = options.sourceMap || options.inputSourceMap != null
+    const s = await shape(code, { ...options, kinds, maxPasses: options.shapePasses, given: options.shapeChoices, sourceMap: wantMap })
+    const { shape: _, shapeChoices: __, ...rest } = options
+    const r = await rename(s.code, { ...rest, sourceType: options.sourceType === 'auto' || !options.sourceType ? resolveSourceType(code) : options.sourceType, inputSourceMap: wantMap ? s.map : undefined, source: options.source })
+    r.report.shape = s.report
+    r.report.input = s.report.input
+    r.shape = { choices: s.choices, orders: s.orders }
+    return r
+  }
   const { target = 'gzip', level = target === 'brotli' ? 11 : 6, starts = ['input', 'frequency'], verify = true, onProgress } = options
   const A = analyze(code, { sourceType: options.sourceType ?? 'auto' })
   const sourceType = A.sourceType

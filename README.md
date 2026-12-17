@@ -81,6 +81,31 @@ Notes:
   are not touched, so the links between chunks stay right.
 - A chunk whose renaming fails is left as the bundler wrote it, with a warning.
 
+## Shape changes (`--shape`, needs `--native`)
+
+With `--shape` (plugin: `shape: true`), shibomi first rewrites a few things whose spelling does not matter, choosing
+for each the spelling that compresses best, and then renames as usual. Every change keeps the meaning without knowing
+anything about the project:
+
+| Kind | Change | When |
+| --- | --- | --- |
+| `order` | Move function declarations within a statement list | Module top level, function bodies, strict-mode blocks. Only declarations with a name declared once in that list; other statements keep their order. Not at the top level of scripts. |
+| `eq` | `a===b` ↔ `b===a` (also `==`, `!==`, `!=`) | One side is a constant, or neither side reads a property or calls anything (only local variables, constants, `undefined`). |
+| `const` | `x<1` ↔ `1>x`; `x*2` ↔ `2*x` (also `&`, `\|`, `^`) | One side is a constant. |
+| `chain` | Reorder the tests in `a&&b&&c` (and `\|\|`) | Each test is `!x` or a comparison of such side-effect-free values that cannot call user code (for `==`, one side `null`/`undefined` or both primitive). |
+| `branch` | `a===b?x:y` ↔ `a!==b?y:x` (also `==`/`!=`) | Any `==`, `!=`, `===` or `!==` test (it still runs once, before the chosen branch). |
+| `quote` | `'x'` ↔ `"x"` | Off by default: it never helped. |
+
+`--shape-kinds order,eq` picks kinds; `--shape-passes <n>` (default 6) bounds the search. The search runs in the Rust
+binary: it estimates each change with the incremental DEFLATE model, moving a function as a delete plus an insert
+and re-pricing only the text whose matches it disturbs.
+
+The shaped code is checked before renaming by an independent comparison (espree + eslint-scope): the two trees must
+be the same up to the changes allowed in the table, with every name and every reference unchanged. A result that fails
+the check, or is not smaller, is dropped and renaming runs on the input. The source map follows every moved piece.
+
+The plugin's cache also remembers the shape, so an unchanged chunk takes no search.
+
 ## What it guarantees
 
 - **Only local names change.** Property names, object keys, labels, globals, `import`/`export` names as seen from
@@ -88,6 +113,9 @@ Notes:
   needed.
 - **Left alone:** every binding a direct `eval` or a `with` statement can see; top-level bindings of scripts;
   `export const x` / `export function f` declarations.
+- **With `--shape`**, also: function declarations may move within their statement list (only where they are hoisted
+  anyway and nothing else moves), and the comparisons and conditions above may be written the other way round. `fn.toString()`
+  of an enclosing function shows the new order.
 - **Checked before writing.** The result is compared with the input by a second, independent scope analysis
   (espree + eslint-scope, while the renamer uses Babel): the two syntax trees must be identical except that each
   variable may have a different name, and every use must still point to the same variable. A result that fails the
@@ -131,6 +159,27 @@ gzip bytes, 150 s per start, best of three starts. Details, runtime checks and b
 shibomi only renames, so it composes with other minifiers: on zod, where terser's reprinting (not its names) is
 worth 1.2 KB, running shibomi on terser's output gives 91,499. Reproduce with `node bench/run.mjs <bundle.js>...`.
 
+### With `--shape` (2026-12-17)
+
+Default settings (`native`, 12 passes, starts `input,frequency`), gzip level 6 and brotli 11 bytes, same esbuild inputs.
+Runtime checks gave the same results as the esbuild output for all ten.
+
+| Bundle | rename only | `--shape` + rename | gzip | brotli |
+| --- | ---: | ---: | ---: | ---: |
+| riakuto Counter | 11,248 | 11,244 | −4 | −2 |
+| riakuto Counter SSR | 9,108 | 9,096 | −12 | −2 |
+| riakuto everything | 21,245 | 21,211 | −34 | +15 |
+| preact | 6,189 | 6,142 | −47 | −50 |
+| lodash-es | 29,232 | 28,701 | −531 (−1.8%) | −245 |
+| vue | 45,047 | 44,873 | −174 | +31 |
+| react + react-dom | 66,018 | 65,466 | −552 (−0.8%) | −220 |
+| zod | 92,284 | 91,440 | −844 (−0.9%) | −391 |
+| d3 | 90,198 | 88,827 | −1,371 (−1.5%) | −440 |
+| three | 182,598 | 182,327 | −271 | +399 |
+
+Almost all of it comes from moving function declarations; the other kinds add 0–0.3% to gzip and often make brotli a
+little larger. Shaping takes 0.5 s (preact) to 20 s (d3) on four cores. Per kind: `bench/results.md`.
+
 ### In real builds (2026-12-17)
 
 `native`, 12 passes, 4 cores, gzip bytes of all JS chunks. Behaviour checked by running the built app in jsdom (React app)
@@ -157,5 +206,7 @@ total, every chunk taken from the cache.
   Use `--target brotli` if you serve brotli. The per-name estimate is still DEFLATE-based and only whole-file results
   are measured with brotli, so it gains a little less, and on lodash-es it finds nothing (the input is returned).
 - The per-try estimate is noisy, so whole-file size moves up and down between passes; the best pass is kept.
+- **`--shape` gains overlap with renaming:** on its own it saves 990 B on three and 531 B on vue, after renaming 271 B
+  and 174 B. Object properties and class members are never reordered (that would be observable).
 - Index source maps (with `sections`) are not supported.
 - Plain JavaScript only (no JSX or TypeScript), parsed as the latest ECMAScript.

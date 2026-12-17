@@ -101,3 +101,40 @@ export function renameSourceMap(A, names, { inputMap, file, source, includeConte
   if (map.debugId) result.debugId = map.debugId
   return result
 }
+
+/**
+ * The source map of a shaped file (see src/shape.mjs). `segments` ([outStart, inStart, length], from applyShape)
+ * say where each piece of `out` was copied from in `code`; every mapping of the input map (or of identityMap) that
+ * falls in a piece moves with it, and each piece starts with the mapping in force where it came from.
+ */
+export function shapeSourceMap(code, out, segments, { inputMap, sourceType = 'module', file, source, includeContent = true } = {}) {
+  const map = inputMap ? readSourceMap(inputMap) : identityMap(code, { sourceType, source, includeContent })
+  const inStarts = lineStarts(code), outStarts = lineStarts(out)
+  // input mappings as (offset, segment without its column), in order
+  const at = [], segs = []
+  decode(map.mappings).forEach((line, l) => { for (const s of line) { at.push(inStarts[l] + s[0]); segs.push(s.slice(1)) } })
+  const lines = outStarts.map(() => [])
+  const put = (o, rest) => { const l = lineOf(outStarts, o); lines[l].push([o - outStarts[l], ...rest]) }
+  const first = (x) => { let lo = 0, hi = at.length; while (lo < hi) { const m = (lo + hi) >> 1; if (at[m] < x) lo = m + 1; else hi = m } return lo }
+  for (const [o, i, len] of segments) {
+    let k = first(i)
+    if (k === at.length || at[k] !== i) {
+      // the mapping in force at i: the last one before it on the same line
+      const l = lineOf(inStarts, i)
+      put(o, k > 0 && at[k - 1] >= inStarts[l] ? segs[k - 1] : [])
+    }
+    for (; k < at.length && at[k] < i + len; k++) put(o + at[k] - i, segs[k])
+  }
+  for (const l of lines) l.sort((x, y) => x[0] - y[0])
+  const result = { version: 3 }
+  if (file !== undefined) result.file = file; else if (map.file !== undefined) result.file = map.file
+  if (map.sourceRoot !== undefined) result.sourceRoot = map.sourceRoot
+  result.sources = map.sources
+  if (map.sourcesContent) result.sourcesContent = map.sourcesContent
+  result.names = map.names ?? []
+  result.mappings = encode(lines)
+  if (map.ignoreList) result.ignoreList = map.ignoreList
+  if (map.x_google_ignoreList) result.x_google_ignoreList = map.x_google_ignoreList
+  if (map.debugId) result.debugId = map.debugId
+  return result
+}

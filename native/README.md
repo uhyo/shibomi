@@ -14,6 +14,11 @@ CLI, `native` in the plugin) uses it to check the result with its own verifier a
 
 A JSON report goes to stderr. The terser start is not ported.
 
+`--choices sites.json --choices-out result.json` runs the shape search instead of renaming (used by `--shape`):
+`sites.json` is `{"sites": [[start, end, [alternatives…]]…], "lists": [[[start, end, movable]…]…]}` in byte
+offsets, written by `src/shape.mjs`; the result is the chosen alternative of every site and the new order of every
+list. `SHIBOMI_NEIGHBORS` (default 8) sets how many likely places each function is tried at per pass.
+
 ## What is the same as the JS version
 
 - **Analysis.** `--dump` prints every binding (name, references, fixed reason, occurrence positions and kinds) and its

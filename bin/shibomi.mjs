@@ -7,7 +7,8 @@ import { rename } from '../src/index.mjs'
 const help = `Usage: shibomi <input.js> [-o output.js] [options]
 
 Renames local variables of an already-minified JavaScript file so that it compresses smaller.
-Only local names change; property names, exports, imports and globals stay as they are.
+Only local names change; property names, exports, imports and globals stay as they are (and, with --shape,
+the order of function declarations and the spelling of some expressions).
 The result is checked against the input with an independent scope analysis before it is written.
 
 Options:
@@ -24,6 +25,11 @@ Options:
                           <input>.map; without one, the map points into the input file itself.
   --input-source-map <f>  Read the input's map from this file instead
   --native <path>         Search with the Rust build of shibomi (native/target/release/shibomi-native); gzip only
+  --shape                 Before renaming, write the code in another shape that compresses smaller: reorder
+                          function declarations and pick among same-length spellings of comparisons, conditions
+                          and && / || chains. Checked separately. Needs --native.
+  --shape-kinds <list>    Which shape changes (default: order,eq,const,chain,branch; also: quote)
+  --shape-passes <n>      Most passes of the shape search (default: 6)
   --no-verify             Skip the independent check (not recommended)
   --report                Print a JSON report to stderr
   -v, --verbose           Print progress to stderr
@@ -37,6 +43,7 @@ const { values, positionals } = parseArgs({
     candidates: { type: 'string', default: '10' }, 'source-type': { type: 'string', default: 'auto' },
     'no-verify': { type: 'boolean', default: false }, 'source-map': { type: 'boolean', default: false },
     'input-source-map': { type: 'string' }, native: { type: 'string' }, report: { type: 'boolean', default: false },
+    shape: { type: 'boolean', default: false }, 'shape-kinds': { type: 'string' }, 'shape-passes': { type: 'string' },
     verbose: { type: 'boolean', short: 'v', default: false }, help: { type: 'boolean', short: 'h', default: false },
   },
 })
@@ -44,6 +51,7 @@ if (values.help || positionals.length !== 1) { console.error(help); process.exit
 if (!['gzip', 'brotli'].includes(values.target)) { console.error('--target must be gzip or brotli'); process.exit(2) }
 
 if (values['source-map'] && !values.output) { console.error('--source-map needs -o'); process.exit(2) }
+if ((values.shape || values['shape-kinds']) && !values.native) { console.error('--shape needs --native'); process.exit(2) }
 
 const inputFile = positionals[0]
 const input = readFileSync(inputFile, 'utf8')
@@ -66,6 +74,8 @@ const result = await rename(input, {
   starts: values.start.split(',').map((s) => s.trim()).filter(Boolean), maxPasses: +values.passes,
   seconds: values.seconds === undefined ? Infinity : +values.seconds, candidates: +values.candidates,
   sourceType: values['source-type'], verify: !values['no-verify'], native: values.native,
+  shape: values['shape-kinds'] ? values['shape-kinds'].split(',').map((s) => s.trim()).filter(Boolean) : values.shape,
+  shapePasses: values['shape-passes'] === undefined ? undefined : +values['shape-passes'],
   sourceMap: values['source-map'], inputSourceMap: inputMap,
   file: values.output && basename(values.output), source: basename(inputFile),
   onProgress: values.verbose ? (p) => console.error(`[${p.start}] pass ${p.pass}: ${p.size} B (best ${p.best}), ${p.changed} renamed, ${(p.ms / 1000).toFixed(1)}s`) : undefined,
@@ -80,4 +90,5 @@ if (values['source-map']) {
 }
 if (values.output) writeFileSync(values.output, code); else process.stdout.write(code)
 if (values.report) console.error(JSON.stringify(report, null, 2))
-else console.error(`${values.target}: ${report.input} -> ${report.output} B (${report.output - report.input}), best start: ${report.bestStart}`)
+else console.error(`${values.target}: ${report.input} -> ${report.output} B (${report.output - report.input}), best start: ${report.bestStart}` +
+  (report.shape ? `; shape ${report.shape.output - report.shape.input} B${report.shape.kept ? ` (kept as is: ${report.shape.kept})` : ''}` : ''))

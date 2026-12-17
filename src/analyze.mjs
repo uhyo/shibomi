@@ -9,7 +9,7 @@ export const KEYWORDS = new Set(('do if in for let new try var case else enum ev
   'extends finally package private continue debugger function arguments interface protected implements instanceof ' +
   'undefined NaN Infinity of as async get set from').split(' '))
 
-const isModuleSource = (ast) => ast.program.body.some((s) => /^(Import|Export)/.test(s.type))
+export const isModuleSource = (ast) => ast.program.body.some((s) => /^(Import|Export)/.test(s.type))
 
 /**
  * @returns {{ code, sourceType, bindings, conf, freeNames, fixedReasons }}
