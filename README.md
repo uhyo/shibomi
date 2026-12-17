@@ -2,7 +2,7 @@
 
 **Documentation: <https://uhyo.github.io/shibomi/>** (usage, and how it works).
 
-**Status: experimental.** Not yet published to npm. The output is checked before it is written (see
+**Status: experimental.** The output is checked before it is written (see
 [What it guarantees](#what-it-guarantees)), but the options and the library API may still change.
 
 shibomi renames the local variables of an already-minified JavaScript file so that the file compresses smaller with
