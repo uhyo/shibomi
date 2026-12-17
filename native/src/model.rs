@@ -494,8 +494,13 @@ fn params() -> (usize, usize, usize, usize) {
 
 /// `occ`: the binding's occurrences in the current text (start, end), sorted; `new_pieces`: the candidate's text there.
 #[allow(non_snake_case)]
+thread_local!(static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool) -> Trial {
-    let (MINW, MAXW, READERS, PARTNERS) = params();
+    let (mut MINW, mut MAXW, READERS, PARTNERS) = params();
+    if WIDE.with(|w| w.get()) {
+        MINW = 1 << 28;
+        MAXW = 1 << 28;
+    }
     let t = &st.t;
     let n = t.len();
     let s0 = st.fresh_floor(occ[0].0);
@@ -573,7 +578,10 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             return Some(x - lo);
         }
         let (a, e) = occ[k - 1];
-        if x < e && x >= a {
+        if x == a {
+            return Some(occ_b[k - 1].0);
+        }
+        if x < e {
             return None;
         }
         Some(occ_b[k - 1].1 + (x - e))
@@ -584,7 +592,10 @@ fn trial(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bool)
             return Some(x + lo);
         }
         let (a, e) = occ_b[k - 1];
-        if x < e && x >= a {
+        if x == a {
+            return Some(occ[k - 1].0);
+        }
+        if x < e {
             return None;
         }
         Some(occ[k - 1].1 + (x - e))
@@ -802,6 +813,10 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
         passes += 1;
         let mut st = State::new(emit(a, &names), None);
         let mut opos = occ_positions(a, &names);
+        if passes == 1 && env("SHIBOMI_DIAG", 0) > 0 {
+            diag(a, &names, &st, &opos, &order, &nl, opts, env("SHIBOMI_DIAG", 0));
+            std::process::exit(0);
+        }
         let mut changed = 0;
         let mut since_rebuild = 0;
         for &i in &order {
@@ -944,4 +959,66 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
         }
     }
     Result { names: best_names, initial, size: best, passes, tries, ms: t0.elapsed().as_millis(), pass_log }
+}
+
+/// Model estimates against real compression for the first `count` bindings of the first pass.
+#[allow(clippy::too_many_arguments)]
+fn diag(a: &Analysis, names: &[String], st: &State, opos: &[Vec<(usize, usize)>], order: &[usize], nl: &[String], opts: &Opts, count: usize) {
+    let base = gzip_size(&emit(a, names), opts.level) as f64;
+    let r = crate::search::Renderer::new(a);
+    let len = a.code.len();
+    let ratio = len as f64 / (emit(a, names).len().max(1)) as f64;
+    let dict_back = ((opts.dict_size + 8000) as f64 * ratio).ceil() as usize;
+    let ztail = (opts.tail as f64 * ratio).ceil() as usize;
+    let mut out = String::from("bind\trefs\tcand\tmodel\twide\ttrue\tlocal\n");
+    for &i in order.iter().take(count) {
+        let cur = names[i].clone();
+        let used: HashSet<&str> = a.conf[i].iter().map(|&j| names[j as usize].as_str()).collect();
+        let mut cands: Vec<&str> = vec![cur.as_str()];
+        for c in nl {
+            if c.len() > cur.len() {
+                break;
+            }
+            if used.contains(c.as_str()) || *c == cur {
+                continue;
+            }
+            if cands.len() > opts.candidates {
+                break;
+            }
+            cands.push(c.as_str());
+        }
+        let (s0, s1) = (
+            a.bindings[i].ids.iter().map(|o| o.start).min().unwrap() as usize,
+            a.bindings[i].ids.iter().map(|o| o.end).max().unwrap() as usize,
+        );
+        let mut dict = Vec::new();
+        r.render(s0.saturating_sub(dict_back), s0, names, None, &mut dict);
+        let d = if dict.len() > opts.dict_size { &dict[dict.len() - opts.dict_size..] } else { &dict[..] };
+        let to = (s1 + ztail).min(len);
+        let local = |c: &str| {
+            let mut body = Vec::new();
+            r.render(s0, to, names, Some((i, c)), &mut body);
+            crate::search::deflate_size(d, &body, opts.level) as f64
+        };
+        let l0 = local(&cur);
+        let rows: Vec<String> = cands[1..]
+            .par_iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let np = pieces_for(a, i, c);
+                let m = trial(st, &opos[i], &np, false).delta / 8.0;
+                WIDE.with(|w| w.set(true));
+                let w = trial(st, &opos[i], &np, false).delta / 8.0;
+                WIDE.with(|w| w.set(false));
+                let mut nn = names.to_vec();
+                nn[i] = c.to_string();
+                let tr = gzip_size(&emit(a, &nn), opts.level) as f64 - base;
+                format!("{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\n", i, a.bindings[i].refs, k + 1, m, w, tr, local(c) - l0)
+            })
+            .collect();
+        for r in rows {
+            out += &r;
+        }
+    }
+    std::fs::write(std::env::var("SHIBOMI_DIAG_OUT").unwrap_or("/tmp/diag.tsv".into()), out).unwrap();
 }

@@ -78,19 +78,27 @@ verified. After an accepted rename the baseline is patched where the windows cha
 matches by source position, occurrence positions shift); only the 3-byte index is rebuilt when a name's length
 changes. `SHIBOMI_CHECK=1` checks the patched state against a full rebuild after every rename.
 
-| bundle | zlib | model | model + zlib check of top 1 |
+| bundle | zlib estimator | model | model + zlib check of top 1 |
 | --- | --- | --- | --- |
-| rk-counter | 2.0 s, −259 B | 0.4 s, 84% | 0.8 s, 100% |
-| rk-ssr | 1.2 s, −214 B | 0.2 s, 67% | 0.5 s, 101% |
-| rk-all | 8.9 s, −891 B | 1.0 s, 88% | 2.6 s, 100% |
-| preact | 0.8 s, −149 B | 0.2 s, 60% | 0.5 s, 120% |
-| lodash | 19.6 s, −314 B | 2.6 s, 68% | 7.6 s, 123% |
-| vue | 26.1 s, −2447 B | 2.6 s, 81% | 8.8 s, 93% |
-| react | 40.2 s, −2034 B | 3.3 s, 36% | 12.7 s, 80% |
-| zod | 17.5 s, −2081 B | 3.7 s, 43% | 7.8 s, 83% |
-| d3 | 46.2 s, −4297 B | 6.6 s, 57% | 16.8 s, 84% |
-| three | 34.7 s, −7072 B | 8.8 s, 72% | 19.7 s, 92% |
+| rk-counter | 2.0 s, −259 B | 0.6 s, −326 B | 1.0 s, −295 B |
+| rk-ssr | 1.2 s, −214 B | 0.4 s, −278 B | 0.6 s, −242 B |
+| rk-all | 8.9 s, −891 B | 1.6 s, −1130 B | 3.1 s, −996 B |
+| preact | 0.8 s, −149 B | 0.3 s, −229 B | 0.5 s, −189 B |
+| lodash | 19.6 s, −314 B | 4.3 s, −943 B | 8.4 s, −643 B |
+| vue | 26.1 s, −2447 B | 4.3 s, −2978 B | 9.6 s, −2656 B |
+| react | 40.2 s, −2034 B | 6.3 s, −2814 B | 13.7 s, −2386 B |
+| zod | 17.5 s, −2081 B | 5.2 s, −2534 B | 7.8 s, −2311 B |
+| d3 | 46.2 s, −4297 B | 10.6 s, −5096 B | 21.6 s, −4764 B |
+| three | 34.7 s, −7072 B | 13.0 s, −8621 B | 19.5 s, −7389 B |
 
-Before the patching (rebuilding tokens, costs and the match list over the whole file after every rename), the
-model took 7.9 s on react and 33.4 s on three. With the zlib check, most of the remaining time is the zlib runs.
-The model alone still loses much of the saving on some large files (react, zod); why is not known yet.
+The model saves more than the zlib estimator on every bundle, also with gzip -9 and Brotli 11 (for example react:
+gzip 2.9% → 4.1%, Brotli 1.2% → 2.2%; lodash Brotli −1.6% → +0.7%).
+
+Why it beats real zlib: `SHIBOMI_DIAG=N` compares, for the first N bindings, each candidate's model estimate with
+the true change of the whole file's gzip size. On react (1485 candidates) the model is off by 1.4 B on average
+with the right sign 96% of the time; the zlib estimator, which compresses only a slice with a 32K dictionary,
+is off by 5.7 B with a −4.9 B bias. Picking each binding's best candidate by the model gets −177 B of the
+possible −207 B; the zlib estimator gets −144 B.
+
+An earlier version mapped a window that started exactly at an occurrence to nothing and silently skipped the
+rest of the trial; that bug, not the cost model, was why the model lost saving on large files.
