@@ -1,6 +1,6 @@
 {
   "name": "shibomi",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Renames the local variables of minified JavaScript so that it compresses smaller with gzip or Brotli. CLI, library, and a Vite / Rollup / Rolldown plugin.",
   "keywords": [
     "minify",
