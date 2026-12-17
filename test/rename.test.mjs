@@ -78,3 +78,12 @@ test('the check catches a renamed exported declaration', () => {
   assert.equal(sameProgram('export function f(a){return a}', 'export function g(a){return a}', 'module'), false)
   assert.equal(sameProgram('export const {a,b:[c]}=o', 'export const {a,b:[d]}=o', 'module'), false)
 })
+
+test('target both: neither gzip nor brotli grows, and the sizes are reported', async () => {
+  const src = Array.from({ length: 30 }, (_, k) => `export function fn${k}(firstArgument, secondArgument) { const localSum = firstArgument + secondArgument * ${k}; return localSum > ${k} ? localSum : secondArgument }`).join('\n')
+  const r = await rename(src, { target: 'both', maxPasses: 2 })
+  assert.deepEqual(Object.keys(r.report.inputSizes).sort(), ['brotli', 'gzip'])
+  for (const k of ['gzip', 'brotli']) assert.ok(r.report.outputSizes[k] <= r.report.inputSizes[k], k)
+  assert.equal(r.report.output, r.report.outputSizes.gzip + r.report.outputSizes.brotli)
+  await assert.rejects(rename(src, { target: 'zstd' }), /target must be one of/)
+})

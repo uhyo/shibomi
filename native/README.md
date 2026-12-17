@@ -9,6 +9,10 @@ target/release/shibomi-native in.js -o out.js --source-type module [--passes 12]
                                  [--candidates 10] [--threads N] [--serial] [--dump analysis.txt] [--names names.json]
 ```
 
+`--target gzip|brotli|both` (default gzip) picks what the search makes smaller; see "Brotli and both" below.
+`--sizes file…` prints each file's gzip (level 6, raw DEFLATE) and Brotli (quality 11) sizes as this crate measures
+them (a testing aid; Node's zlib and Brotli give slightly different numbers on large files).
+
 `--names` writes the chosen name of every binding, in analysis order, as a JSON array. The JS side (`--native` in the
 CLI, `native` in the plugin) uses it to check the result with its own verifier and to build source maps.
 
@@ -115,3 +119,37 @@ possible −207 B; the zlib estimator gets −144 B.
 
 An earlier version mapped a window that started exactly at an occurrence to nothing and silently skipped the
 rest of the trial; that bug, not the cost model, was why the model lost saving on large files.
+
+## Brotli and both (`--target`, 2026-12-17)
+
+`--target brotli` runs the same search with a second cost model that imitates Brotli instead of zlib:
+
+- **Window:** the whole file (Brotli's window is 4 MiB at quality 11), not 32 KiB.
+- **Parse:** a lazy parse that chooses among matches by their estimated saving (match length × average literal cost
+  minus the match's cost), not by length alone, and that tries the last distance first, as Brotli's distance cache
+  makes a repeat almost free (a repeated distance may also copy just 2 bytes).
+- **Costs:** literals are priced by 64 contexts (the classes of the two previous bytes, roughly Brotli's UTF-8 context
+  mode), smoothed towards their overall frequency; matches by Brotli's insert-and-copy length codes and its distance
+  buckets with extra bits. The baseline is parsed once with flat costs, the costs are taken from that parse, and the
+  file is parsed again with them.
+- **Windows of a trial** end only where the parse is back in step with the baseline and has the same last distance,
+  since the next match's price depends on it.
+- **Whole-file checks** use real Brotli (the `brotli` crate, quality 11, window 22) after every pass, on a separate
+  thread while the next pass runs.
+
+`--target both` keeps one state per model and scores a change by the sum of the two estimates; the whole-file check
+keeps a pass only if neither real size is above the input's. `SHIBOMI_BOTH_TOL=bits` would also refuse single
+changes that cost one compressor more than that (off by default: in tests it kept gzip about 0.5% larger without
+helping Brotli). The shape search (`--choices`) takes `--target` too.
+
+Brotli at quality 11 is not smooth: renaming one variable can move the output by ±40 bytes through the encoder's
+block splitting and context clustering, which no local model sees (`SHIBOMI_DIAG` shows it: the model's estimates
+correlate 0.5–0.8 with Brotli's real changes, against 0.99 for gzip). Greedy search with real Brotli on every
+candidate (an upper-bound check, minutes per bundle) did no better than the model: from the gzip-optimized names it
+reached preact 5,691 B and rk-counter 9,882 B, the model 5,696 B and 9,869 B.
+
+Knobs: `SHIBOMI_BR_CHAIN` (128 candidates per position), `SHIBOMI_BR_WALK` (hash-group entries a trial looks at per
+position, default the chain length; 48 is about 20% faster and about 0.2% larger on three), `SHIBOMI_BR_LAZY` (bits a
+later match must save to replace a pending one, 0), `SHIBOMI_BR_ITER` (cost re-estimates of the baseline, 1),
+`SHIBOMI_BR_MOVE_RANGE` (how far back the shape search's Brotli trials look, 256 KiB).
+

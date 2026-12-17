@@ -16,11 +16,23 @@ pub struct Opts {
     pub max_passes: usize,
     pub dict_size: usize,
     pub parallel: bool,
+    pub target: crate::model::Target,
+    /// sizes the result must not exceed, one per mode of the target (the input's)
+    pub limit: Option<Vec<usize>>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { level: 6, candidates: 10, tail: 2048, max_passes: 12, dict_size: 32768, parallel: true }
+        Opts {
+            level: 6,
+            candidates: 10,
+            tail: 2048,
+            max_passes: 12,
+            dict_size: 32768,
+            parallel: true,
+            target: crate::model::Target::Gzip,
+            limit: None,
+        }
     }
 }
 
@@ -28,6 +40,8 @@ pub struct Result {
     pub names: Vec<String>,
     pub initial: usize,
     pub size: usize,
+    /// real size per mode of the target (size is their sum)
+    pub sizes: Vec<usize>,
     pub passes: usize,
     pub tries: usize,
     pub ms: u128,
@@ -250,5 +264,5 @@ pub fn search(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             break;
         }
     }
-    Result { names: best_names, initial, size: best, passes, tries, ms: t0.elapsed().as_millis(), pass_log }
+    Result { names: best_names, initial, size: best, sizes: vec![best], passes, tries, ms: t0.elapsed().as_millis(), pass_log }
 }

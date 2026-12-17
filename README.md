@@ -24,7 +24,7 @@ node bin/shibomi.mjs dist/bundle.min.js -o dist/bundle.shibomi.js
 | Option | Default | |
 | --- | --- | --- |
 | `-o, --output <file>` | stdout | |
-| `--target <gzip\|brotli>` | `gzip` | Compressor to optimize for. Use the one your server sends. |
+| `--target <gzip\|brotli\|both>` | `gzip` | Compressor to optimize for. Use the one your server sends. `both` makes the sum of the two smaller and never lets either one grow; use it if you serve both. |
 | `--level <n>` | gzip 6, brotli 11 | Level to measure with. |
 | `--start <list>` | `input,frequency` | Starting names: `input` (the names already in the file), `frequency` (most-used variable gets the shortest name), `terser` (terser's mangler; needs the optional `terser` dependency). Each start is searched and the smallest verified result wins. |
 | `--passes <n>` | `12` | Most passes per start. More passes usually help a little more. |
@@ -33,7 +33,7 @@ node bin/shibomi.mjs dist/bundle.min.js -o dist/bundle.shibomi.js
 | `--source-type <t>` | `auto` | `module` or `script`. `auto` treats a file with no `import`/`export` as a script and keeps its top-level names. Pass `module` for ES module bundles that have no exports. |
 | `--source-map` | | Write `<output>.map` and point the output's `sourceMappingURL` at it. Needs `-o`. The input's own map is read from its `sourceMappingURL` comment (a file or a `data:` URL) or from `<input>.map`, and the new map points through it to the original sources. |
 | `--input-source-map <file>` | | Use this file as the input's map. |
-| `--native <path>` | | Search with the Rust binary (`native/target/release/shibomi-native`, see `native/README.md`) instead of in JS. About 5–10 times faster and usually smaller; gzip target only. Its names are still checked by the JS verifier. |
+| `--native <path>` | | Search with the Rust binary (`native/target/release/shibomi-native`, see `native/README.md`) instead of in JS. About 5–10 times faster and usually smaller; has its own gzip and Brotli models. Its names are still checked by the JS verifier. |
 | `--report` | | JSON report on stderr. |
 | `-v` | | Progress on stderr. |
 
@@ -180,6 +180,30 @@ Runtime checks gave the same results as the esbuild output for all ten.
 Almost all of it comes from moving function declarations; the other kinds add 0–0.3% to gzip and often make brotli a
 little larger. Shaping takes 0.5 s (preact) to 20 s (d3) on four cores. Per kind: `bench/results.md`.
 
+### Brotli and both targets (2026-12-17)
+
+`native`, default settings, gzip level 6 / brotli 11 bytes measured with Node, same esbuild inputs. "before" is
+`--target gzip`, the default. Run times and `--shape` with each target: `bench/results.md`.
+
+| Bundle | esbuild | `gzip` (before) | `brotli` | `both` |
+| --- | ---: | ---: | ---: | ---: |
+| riakuto Counter | 11,069 / 10,111 | 10,780 / 9,889 (−2.2%) | 10,815 / 9,867 (−2.4%) | 10,796 / 9,869 (−2.4%) |
+| riakuto Counter SSR | 9,215 / 8,352 | 8,942 / 8,125 (−2.7%) | 8,979 / 8,140 (−2.5%) | 8,951 / 8,118 (−2.8%) |
+| riakuto everything | 21,878 / 19,897 | 20,680 / 18,989 (−4.6%) | 20,882 / 19,020 (−4.4%) | 20,774 / 18,995 (−4.5%) |
+| preact | 6,417 / 5,845 | 6,189 / 5,712 (−2.3%) | 6,237 / 5,696 (−2.5%) | 6,217 / 5,707 (−2.4%) |
+| lodash-es | 30,419 / 26,464 | 29,232 / 26,133 (−1.3%) | 29,995 / 25,934 (−2.0%) | 29,644 / 26,100 (−1.4%) |
+| vue | 48,230 / 43,248 | 45,047 / 41,192 (−4.8%) | 45,636 / 40,925 (−5.4%) | 45,159 / 40,973 (−5.3%) |
+| react + react-dom | 69,046 / 59,255 | 65,963 / 57,720 (−2.6%) | 66,918 / 57,262 (−3.4%) | 66,472 / 57,469 (−3.0%) |
+| zod | 94,971 / 77,870 | 92,284 / 76,448 (−1.8%) | 92,981 / 76,035 (−2.4%) | 92,656 / 76,269 (−2.1%) |
+| d3 | 95,747 / 80,930 | 90,198 / 78,224 (−3.3%) | 91,431 / 76,835 (−5.1%) | 90,298 / 77,069 (−4.8%) |
+| three | 191,712 / 155,549 | 182,598 / 150,862 (−3.0%) | 184,900 / 149,219 (−4.1%) | 183,308 / 149,576 (−3.8%) |
+
+`--target brotli` makes brotli 0.2–1.8 points smaller than the gzip target on the seven larger bundles, at a cost of
+0.7–2.5 points of gzip. On the three small riakuto bundles the two targets are within 0.3% of each other either way.
+`both` sits between the two on brotli and loses 0.1–1.4% gzip against the gzip target; no size grows against esbuild.
+Runtime checks gave the same results as the esbuild output (riakuto Counter needs a DOM and react + react-dom exports
+nothing callable when bundled this way, so for those two only the scope check and loading were checked).
+
 ### In real builds (2026-12-17)
 
 `native`, 12 passes, 4 cores, gzip bytes of all JS chunks. Behaviour checked by running the built app in jsdom (React app)
@@ -202,9 +226,12 @@ total, every chunk taken from the cache.
 - **Search is slow on big files** and still improving when stopped: three (660 KB minified) has not converged after
   several minutes.
 - **The starting point matters**, by up to about 1% of the gzip size, and which start is best depends on the bundle.
-- **Brotli.** Names chosen for gzip usually help brotli too, but not always (lodash-es got 321 B larger under brotli).
-  Use `--target brotli` if you serve brotli. The per-name estimate is still DEFLATE-based and only whole-file results
-  are measured with brotli, so it gains a little less, and on lodash-es it finds nothing (the input is returned).
+- **Brotli.** Names chosen for gzip usually help brotli too, but less. With `native`, `--target brotli` uses a cost
+  model of Brotli itself (see `native/README.md`); without it, the per-name estimate is still DEFLATE-based and only
+  whole-file results are measured with brotli. Brotli at quality 11 moves by tens of bytes on single renames for reasons
+  no local model sees, so its gains are smaller than gzip's.
+- **gzip numbers differ a little between zlib builds.** Node (Chromium's zlib) and the Rust binary (standard zlib) can
+  give sizes 100–200 B apart on big files. Final choices are checked with Node's numbers.
 - The per-try estimate is noisy, so whole-file size moves up and down between passes; the best pass is kept.
 - **`--shape` gains overlap with renaming:** on its own it saves 990 B on three and 531 B on vue, after renaming 271 B
   and 174 B. Object properties and class members are never reordered (that would be observable).

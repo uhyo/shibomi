@@ -13,8 +13,9 @@ The result is checked against the input with an independent scope analysis befor
 
 Options:
   -o, --output <file>     Write here (default: stdout)
-  --target <gzip|brotli>  Compressor to optimize for (default: gzip)
-  --level <n>             Compression level to measure with (default: gzip 6, brotli 11)
+  --target <t>            Compressor to optimize for: gzip, brotli, or both (smaller in total and larger for
+                          neither, measured at gzip 6 and Brotli 11) (default: gzip)
+  --level <n>             Compression level to measure with, for gzip or brotli (default: gzip 6, brotli 11)
   --start <list>          Comma-separated starting points: input, frequency, terser (default: input,frequency)
   --passes <n>            Most passes per start (default: 12). The output depends only on input and options.
   --seconds <n>           Also stop each start after this many seconds (makes the output depend on machine speed)
@@ -24,7 +25,7 @@ Options:
                           The input's map is read from its sourceMappingURL comment (a file or a data: URL) or
                           <input>.map; without one, the map points into the input file itself.
   --input-source-map <f>  Read the input's map from this file instead
-  --native <path>         Search with the Rust build of shibomi (native/target/release/shibomi-native); gzip only
+  --native <path>         Search with the Rust build of shibomi (native/target/release/shibomi-native)
   --shape                 Before renaming, write the code in another shape that compresses smaller: reorder
                           function declarations and pick among same-length spellings of comparisons, conditions
                           and && / || chains. Checked separately. Needs --native.
@@ -48,7 +49,7 @@ const { values, positionals } = parseArgs({
   },
 })
 if (values.help || positionals.length !== 1) { console.error(help); process.exit(values.help ? 0 : 2) }
-if (!['gzip', 'brotli'].includes(values.target)) { console.error('--target must be gzip or brotli'); process.exit(2) }
+if (!['gzip', 'brotli', 'both'].includes(values.target)) { console.error('--target must be gzip, brotli or both'); process.exit(2) }
 
 if (values['source-map'] && !values.output) { console.error('--source-map needs -o'); process.exit(2) }
 if ((values.shape || values['shape-kinds']) && !values.native) { console.error('--shape needs --native'); process.exit(2) }
@@ -90,5 +91,5 @@ if (values['source-map']) {
 }
 if (values.output) writeFileSync(values.output, code); else process.stdout.write(code)
 if (values.report) console.error(JSON.stringify(report, null, 2))
-else console.error(`${values.target}: ${report.input} -> ${report.output} B (${report.output - report.input}), best start: ${report.bestStart}` +
+else console.error(`${Object.keys(report.inputSizes).map((k) => `${k}: ${report.inputSizes[k]} -> ${report.outputSizes[k]} B (${report.outputSizes[k] - report.inputSizes[k]})`).join(', ')}, best start: ${report.bestStart}` +
   (report.shape ? `; shape ${report.shape.output - report.shape.input} B${report.shape.kept ? ` (kept as is: ${report.shape.kept})` : ''}` : ''))

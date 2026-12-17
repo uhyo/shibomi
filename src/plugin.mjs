@@ -25,7 +25,7 @@ const matches = (pattern, name) => pattern === undefined ? true
 
 /**
  * @param {object} [options]
- * @param {'gzip'|'brotli'} [options.target] compressor to optimize for (default gzip)
+ * @param {'gzip'|'brotli'|'both'} [options.target] compressor to optimize for (default gzip; both: smaller in total, larger for neither)
  * @param {number} [options.level]
  * @param {string[]} [options.starts] default ['input', 'frequency']
  * @param {number} [options.passes] most passes per start (default 12)
@@ -88,7 +88,7 @@ export default function shibomi(options = {}) {
   function summary(env) {
     if (!log || !stats?.chunks) return
     const d = stats.output - stats.input
-    console.log(`shibomi${env ? ` (${env})` : ''}: ${stats.chunks} chunk${stats.chunks === 1 ? '' : 's'}, ${renameOptions.target} ${stats.input} -> ${stats.output} B (${d <= 0 ? '' : '+'}${d}, ${(100 * d / stats.input).toFixed(1)}%), ${(stats.ms / 1000).toFixed(1)}s${stats.cached ? `, ${stats.cached} from cache` : ''}`)
+    console.log(`shibomi${env ? ` (${env})` : ''}: ${stats.chunks} chunk${stats.chunks === 1 ? '' : 's'}, ${renameOptions.target === 'both' ? 'gzip+brotli' : renameOptions.target} ${stats.input} -> ${stats.output} B (${d <= 0 ? '' : '+'}${d}, ${(100 * d / stats.input).toFixed(1)}%), ${(stats.ms / 1000).toFixed(1)}s${stats.cached ? `, ${stats.cached} from cache` : ''}`)
     stats.chunks = 0
   }
 

@@ -24,10 +24,199 @@ const NICE: usize = 128;
 const CHAIN: usize = 128;
 const HBITS: usize = 15;
 const HSIZE: usize = 1 << HBITS;
+/// Brotli's window at quality 11 with the default lgwin 22 (also Node's default).
+const BR_MAX_DIST: usize = (1 << 22) - 16;
+
+/// Which compressor the model imitates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// zlib level 6: 32 KiB window, hash chains, lazy matching, Huffman-coded literals, lengths and distances.
+    Deflate,
+    /// Brotli quality 11, roughly: a window of the whole file, cheap repeats of the last distance, literals priced
+    /// by the two bytes before them, insert and copy lengths in one command.
+    Brotli,
+}
+
+pub static TRIAL_NS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PARSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static OVERRUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BR_PARAMS: std::sync::OnceLock<(usize, f64, usize, usize, usize, f64)> = std::sync::OnceLock::new();
+/// (chain length, lazy margin in bits) for Brotli mode
+/// Brotli parse knobs: chain length, lazy margin (bits), match length that ends the chain walk, pending match length
+/// that skips the next search, hash-group entries a trial looks at per position, and (for target both) the most bits a
+/// change may cost in one compressor (default: no limit; the sum decides, and the whole-file check keeps either size
+/// from growing).
+fn br_params() -> (usize, f64, usize, usize, usize, f64) {
+    *BR_PARAMS.get_or_init(|| {
+        let chain = env("SHIBOMI_BR_CHAIN", 128);
+        (
+            chain,
+            env("SHIBOMI_BR_LAZY", 0) as f64,
+            env("SHIBOMI_BR_NICE", MAX_MATCH),
+            env("SHIBOMI_BR_SKIP", NICE),
+            env("SHIBOMI_BR_WALK", chain),
+            env("SHIBOMI_BOTH_TOL", usize::MAX) as f64,
+        )
+    })
+}
+
+impl Mode {
+    #[inline]
+    fn max_dist(self) -> usize {
+        match self {
+            Mode::Deflate => MAX_DIST,
+            Mode::Brotli => BR_MAX_DIST,
+        }
+    }
+    #[inline]
+    fn chain(self) -> usize {
+        match self {
+            Mode::Deflate => CHAIN,
+            Mode::Brotli => br_params().0,
+        }
+    }
+    /// real compressed size of a whole file
+    pub fn size(self, t: &[u8]) -> usize {
+        match self {
+            Mode::Deflate => gzip_size(t, 6),
+            Mode::Brotli => brotli_size(t),
+        }
+    }
+}
+
+/// What the search makes smaller.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Gzip,
+    Brotli,
+    /// both: a change must not make either noticeably worse, and the sum of the two decides
+    Both,
+}
+
+impl Target {
+    pub fn parse(s: &str) -> Target {
+        match s {
+            "gzip" => Target::Gzip,
+            "brotli" => Target::Brotli,
+            "both" => Target::Both,
+            _ => panic!("--target must be gzip, brotli or both"),
+        }
+    }
+    pub fn modes(self) -> Vec<Mode> {
+        match self {
+            Target::Gzip => vec![Mode::Deflate],
+            Target::Brotli => vec![Mode::Brotli],
+            Target::Both => vec![Mode::Deflate, Mode::Brotli],
+        }
+    }
+    /// real sizes of a whole file, one per mode
+    pub fn sizes(self, t: &[u8]) -> Vec<usize> {
+        let m = self.modes();
+        if m.len() == 1 {
+            vec![m[0].size(t)]
+        } else {
+            m.par_iter().map(|m| m.size(t)).collect()
+        }
+    }
+    /// One score from the models' estimates (bits); None when a change is not allowed.
+    fn score(self, ds: &[f64]) -> Option<f64> {
+        if ds.len() == 1 {
+            return Some(ds[0]);
+        }
+        let tol = br_params().5;
+        if ds.iter().any(|&d| d > tol) {
+            None
+        } else {
+            Some(ds.iter().sum())
+        }
+    }
+    /// whether real sizes `now` beat `best`, none of them above `limit` (the input's sizes)
+    pub fn better(self, now: &[usize], best: Option<&[usize]>, limit: Option<&[usize]>) -> bool {
+        if let Some(l) = limit {
+            if now.iter().zip(l).any(|(a, b)| a > b) {
+                return false;
+            }
+        }
+        match best {
+            None => true,
+            Some(b) => now.iter().sum::<usize>() < b.iter().sum::<usize>(),
+        }
+    }
+}
+
+/// Brotli quality 11, window 22 (Node's defaults).
+pub fn brotli_size(t: &[u8]) -> usize {
+    let params = brotli::enc::BrotliEncoderParams { quality: 11, lgwin: 22, size_hint: t.len(), ..Default::default() };
+    let mut out = Vec::with_capacity(t.len() / 3 + 64);
+    let mut input = t;
+    brotli::BrotliCompress(&mut input, &mut out, &params).expect("brotli");
+    out.len()
+}
+
+/// Read access to a text. A trial's candidate text is the current text up to the first renamed occurrence, followed
+/// by a short copy with the candidate's pieces (`Virt`), so a far match (Brotli) needs no copy of the whole file.
+pub(crate) trait Text {
+    fn at(&self, i: usize) -> u8;
+    fn tlen(&self) -> usize;
+    /// length of the common prefix of the texts at c and s, at most `max`
+    fn common(&self, c: usize, s: usize, max: usize) -> usize;
+}
+
+impl Text for [u8] {
+    #[inline]
+    fn at(&self, i: usize) -> u8 {
+        self[i]
+    }
+    #[inline]
+    fn tlen(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn common(&self, c: usize, s: usize, max: usize) -> usize {
+        let mut l = 0;
+        while l < max && self[c + l] == self[s + l] {
+            l += 1;
+        }
+        l
+    }
+}
+
+pub(crate) struct Virt<'a> {
+    t: &'a [u8],
+    lo: usize,
+    tail: Vec<u8>,
+}
+
+impl Text for Virt<'_> {
+    #[inline]
+    fn at(&self, i: usize) -> u8 {
+        if i < self.lo {
+            self.t[i]
+        } else {
+            self.tail[i - self.lo]
+        }
+    }
+    #[inline]
+    fn tlen(&self) -> usize {
+        self.lo + self.tail.len()
+    }
+    #[inline]
+    fn common(&self, c: usize, s: usize, max: usize) -> usize {
+        if c >= self.lo {
+            return self.tail[..].common(c - self.lo, s - self.lo, max);
+        }
+        let mut l = 0;
+        while l < max && self.at(c + l) == self.at(s + l) {
+            l += 1;
+        }
+        l
+    }
+}
 
 #[inline]
-fn h3(b: &[u8], p: usize) -> usize {
-    (((b[p] as usize) << 10) ^ ((b[p + 1] as usize) << 5) ^ (b[p + 2] as usize)) & (HSIZE - 1)
+fn h3<T: Text + ?Sized>(b: &T, p: usize) -> usize {
+    (((b.at(p) as usize) << 10) ^ ((b.at(p + 1) as usize) << 5) ^ (b.at(p + 2) as usize)) & (HSIZE - 1)
 }
 
 /// Positions of every 3-byte string, grouped by hash, ascending within a group.
@@ -91,24 +280,173 @@ fn dist_extra(c: usize) -> u32 {
     }
 }
 
-#[allow(non_snake_case)]
-const _X: () = ();
-#[derive(Clone, Copy, Debug)]
+// Brotli's insert and copy length codes (RFC 7932, 5).
+const BR_INS_BASE: [u32; 24] =
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+const BR_INS_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
+const BR_COPY_BASE: [u32; 24] =
+    [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+const BR_COPY_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+#[inline]
+fn br_code(base: &[u32; 24], v: usize) -> usize {
+    base.partition_point(|&b| b as usize <= v) - 1
+}
+/// Brotli distance bucket (no postfix bits, no direct codes) and its extra bits
+#[inline]
+fn br_dist(d: usize) -> (usize, u32) {
+    let x = (d + 3) as u32;
+    let nb = 31 - x.leading_zeros() - 1; // >= 1
+    let hi = (x >> nb) & 1;
+    ((2 * (nb - 1) + hi) as usize, nb)
+}
+
+/// Literal context in Brotli mode: a class of the previous byte and a coarser class of the one before.
+#[inline]
+fn cls1(c: u8) -> usize {
+    match c {
+        b' ' | b'\n' | b'\t' | b'\r' => 0,
+        b'a' | b'e' | b'i' | b'o' | b'u' => 1,
+        b'a'..=b'z' | b'_' | b'$' => 2,
+        b'A'..=b'Z' => 3,
+        b'0'..=b'9' => 4,
+        b'.' => 5,
+        b',' => 6,
+        b'(' | b'[' => 7,
+        b')' | b']' => 8,
+        b'{' => 9,
+        b'}' => 10,
+        b'=' => 11,
+        b'"' | b'\'' | b'`' => 12,
+        b';' => 13,
+        b':' | b'?' | b'!' => 14,
+        _ => 15,
+    }
+}
+#[inline]
+fn cls2(c: u8) -> usize {
+    match c {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => 0,
+        b'(' | b'[' | b'{' | b',' | b'=' | b':' | b';' => 1,
+        b')' | b']' | b'}' => 2,
+        _ => 3,
+    }
+}
+#[inline]
+fn lctx<T: Text + ?Sized>(b: &T, pos: usize) -> usize {
+    let p1 = if pos > 0 { b.at(pos - 1) } else { 0 };
+    let p2 = if pos > 1 { b.at(pos - 2) } else { 0 };
+    cls1(p1) * 4 + cls2(p2)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tok {
     pub pos: u32,
     pub len: u16, // 1 = literal
-    pub dist: u16,
+    pub dist: u32,
 }
 
 /// Bits per token, from symbol frequencies of the whole file's baseline parse.
 pub struct Costs {
+    mode: Mode,
     lit: [f32; 256],
     len: Vec<f32>, // by match length 0..=258
     dist: [f32; 30],
+    // Brotli mode
+    blit: Vec<f32>, // 64 contexts x 256
+    bins: [f32; 24],
+    bcopy: Vec<f32>, // by match length, code bits + extra bits
+    bdist: [f32; 64], // [0]: last distance again; [1 + bucket]: code bits + extra bits
+    /// average literal cost, used to weigh matches against literals while parsing
+    avg_lit: f64,
+}
+
+/// Running state of a parse that prices tokens: last match distance, literals since the last match.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Run {
+    last: usize,
+    lits: usize,
 }
 
 impl Costs {
-    fn from_tokens(t: &[u8], toks: &[Tok]) -> Costs {
+    fn flat(mode: Mode) -> Costs {
+        Costs {
+            mode,
+            lit: [8.0; 256],
+            len: vec![8.0; MAX_MATCH + 1],
+            dist: [5.0; 30],
+            blit: vec![8.0; 64 * 256],
+            bins: [3.0; 24],
+            bcopy: vec![6.0; MAX_MATCH + 1],
+            bdist: [8.0; 64],
+            avg_lit: 8.0,
+        }
+    }
+    fn from_tokens(mode: Mode, t: &[u8], toks: &[Tok]) -> Costs {
+        let bits = |f: f64, tot: f64| ((tot / f).log2()).clamp(1.0, 15.0) as f32;
+        if mode == Mode::Brotli {
+            let mut ctx = vec![0f64; 64 * 256];
+            let mut o0 = [0f64; 256];
+            let mut ins = [0.5f64; 24];
+            let mut copy = [0.5f64; 24];
+            let mut dd = [0.5f64; 64];
+            let mut run = Run::default();
+            for k in toks {
+                if k.len == 1 {
+                    let c = t[k.pos as usize] as usize;
+                    ctx[lctx(t, k.pos as usize) * 256 + c] += 1.0;
+                    o0[c] += 1.0;
+                    run.lits += 1;
+                } else {
+                    ins[br_code(&BR_INS_BASE, run.lits)] += 1.0;
+                    copy[br_code(&BR_COPY_BASE, k.len as usize)] += 1.0;
+                    if k.dist as usize == run.last {
+                        dd[0] += 1.0;
+                    } else {
+                        dd[1 + br_dist(k.dist as usize).0] += 1.0;
+                    }
+                    run = Run { last: k.dist as usize, lits: 0 };
+                }
+            }
+            let tot0: f64 = o0.iter().sum::<f64>() + 256.0 * 0.5;
+            let mut blit = vec![0f32; 64 * 256];
+            let mut avg = 0f64;
+            for x in 0..64 {
+                let row = &ctx[x * 256..(x + 1) * 256];
+                let tot: f64 = row.iter().sum();
+                for c in 0..256 {
+                    // smoothed towards the order-0 frequency
+                    let p0 = (o0[c] + 0.5) / tot0;
+                    let p = (row[c] + 2.0 * p0) / (tot + 2.0);
+                    blit[x * 256 + c] = ((1.0 / p).log2()).clamp(1.0, 15.0) as f32;
+                    avg += row[c] * blit[x * 256 + c] as f64;
+                }
+            }
+            let nlit: f64 = o0.iter().sum();
+            let it: f64 = ins.iter().sum();
+            let ct: f64 = copy.iter().sum();
+            let dt: f64 = dd.iter().sum();
+            let mut bins = [0f32; 24];
+            for c in 0..24 {
+                bins[c] = bits(ins[c], it) + BR_INS_EXTRA[c] as f32;
+            }
+            let mut bcopy = vec![0f32; MAX_MATCH + 1];
+            for (l, v) in bcopy.iter_mut().enumerate().skip(2) {
+                let c = br_code(&BR_COPY_BASE, l);
+                *v = bits(copy[c], ct) + BR_COPY_EXTRA[c] as f32;
+            }
+            let mut bdist = [0f32; 64];
+            bdist[0] = bits(dd[0], dt);
+            for b in 0..63 {
+                bdist[1 + b] = bits(dd[1 + b], dt) + (b / 2 + 1) as f32;
+            }
+            let mut c = Costs::flat(mode);
+            c.blit = blit;
+            c.bins = bins;
+            c.bcopy = bcopy;
+            c.bdist = bdist;
+            c.avg_lit = if nlit > 0.0 { avg / nlit } else { 8.0 };
+            return c;
+        }
         let mut ll = [0.5f64; 286];
         let mut dd = [0.5f64; 30];
         for k in toks {
@@ -120,7 +458,6 @@ impl Costs {
             }
         }
         ll[256] += 1.0;
-        let bits = |f: f64, tot: f64| ((tot / f).log2()).clamp(1.0, 15.0) as f32;
         let lt: f64 = ll.iter().sum();
         let dt: f64 = dd.iter().sum();
         let mut lit = [0f32; 256];
@@ -136,39 +473,91 @@ impl Costs {
         for c in 0..30 {
             dist[c] = bits(dd[c], dt) + dist_extra(c) as f32;
         }
-        Costs { lit, len, dist }
+        let mut c = Costs::flat(mode);
+        c.lit = lit;
+        c.len = len;
+        c.dist = dist;
+        c
+    }
+    #[inline]
+    fn lcost<T: Text + ?Sized>(&self, b: &T, pos: usize) -> f64 {
+        match self.mode {
+            Mode::Deflate => self.lit[b.at(pos) as usize] as f64,
+            Mode::Brotli => self.blit[lctx(b, pos) * 256 + b.at(pos) as usize] as f64,
+        }
+    }
+    /// a match of `len` at `dist`; `run`: state before it (Brotli: repeat distance, insert length)
+    #[inline]
+    fn mcost(&self, len: usize, dist: usize, run: Run) -> f64 {
+        match self.mode {
+            Mode::Deflate => (self.len[len] + self.dist[dist_code(dist)]) as f64,
+            Mode::Brotli => {
+                let d = if dist == run.last { self.bdist[0] } else { self.bdist[1 + br_dist(dist).0] };
+                (self.bins[br_code(&BR_INS_BASE, run.lits)] + self.bcopy[len] + d) as f64
+            }
+        }
+    }
+    /// Brotli: cost of a match minus what its bytes would cost as literals, for choosing among matches
+    #[inline]
+    fn gain(&self, len: usize, dist: usize, run: Run) -> f64 {
+        len as f64 * self.avg_lit - self.mcost(len, dist, Run { lits: 0, ..run })
+    }
+    /// price one token of a parse in order, and advance the running state
+    #[inline]
+    fn price<T: Text + ?Sized>(&self, b: &T, k: &Tok, run: &mut Run) -> f64 {
+        if k.len == 1 {
+            run.lits += 1;
+            self.lcost(b, k.pos as usize)
+        } else {
+            let c = self.mcost(k.len as usize, k.dist as usize, *run);
+            *run = Run { last: k.dist as usize, lits: 0 };
+            c
+        }
     }
     /// a match whose distance went out of range is priced as literals
     fn tok_any(&self, b: &[u8], pos: usize, len: usize, dist: isize) -> f64 {
-        if len > 1 && (dist <= 0 || dist as usize > MAX_DIST) {
-            (pos..pos + len).map(|q| self.lit[b[q] as usize] as f64).sum()
+        if len > 1 && (dist <= 0 || dist as usize > self.mode.max_dist()) {
+            (pos..pos + len).map(|q| self.lcost(b, q)).sum()
+        } else if len == 1 {
+            self.lcost(b, pos)
         } else {
-            self.tok(b, pos, len, dist as usize)
-        }
-    }
-    #[inline]
-    fn tok(&self, b: &[u8], pos: usize, len: usize, dist: usize) -> f64 {
-        if len == 1 {
-            self.lit[b[pos] as usize] as f64
-        } else {
-            (self.len[len] + self.dist[dist_code(dist)]) as f64
+            self.mcost(len, dist as usize, Run { last: 0, lits: 0 })
         }
     }
 }
 
-/// zlib's deflate_slow (level 6 parameters) over `b[start..end]`, starting in a fresh state (no pending match).
+/// Parse `b[start..end]` from a fresh state (no pending match), as the costs' mode does it.
 /// `chain(s, h, out)` fills `out` with earlier positions whose 3 bytes hash to h, nearest first.
-/// `stop(pos)` is called at every fresh state (right after a match); returning true ends the parse there.
-fn parse(
-    b: &[u8],
+/// `stop(pos, last)` is called at every fresh state (right after a match, `last` its distance); returning true ends
+/// the parse there. `run`: state at `start` (only its `last` matters: a fresh state has no pending literals).
+#[allow(clippy::too_many_arguments)]
+fn parse<T: Text + ?Sized>(
+    b: &T,
     start: usize,
     end: usize,
     costs: &Costs,
     toks: &mut Vec<Tok>,
     chain: &mut dyn FnMut(usize, usize, &mut Vec<u32>),
-    stop: &mut dyn FnMut(usize) -> bool,
+    stop: &mut dyn FnMut(usize, usize) -> bool,
+    run: Run,
 ) -> (f64, usize) {
-    let n = end.min(b.len());
+    match costs.mode {
+        Mode::Deflate => parse_deflate(b, start, end, costs, toks, chain, stop),
+        Mode::Brotli => parse_brotli(b, start, end, costs, toks, chain, stop, run),
+    }
+}
+
+/// zlib's deflate_slow (level 6 parameters).
+fn parse_deflate<T: Text + ?Sized>(
+    b: &T,
+    start: usize,
+    end: usize,
+    costs: &Costs,
+    toks: &mut Vec<Tok>,
+    chain: &mut dyn FnMut(usize, usize, &mut Vec<u32>),
+    stop: &mut dyn FnMut(usize, usize) -> bool,
+) -> (f64, usize) {
+    let n = end.min(b.tlen());
     let mut s = start;
     let (mut match_len, mut match_start) = (MIN_MATCH - 1, 0usize);
     let mut avail = false;
@@ -177,7 +566,7 @@ fn parse(
     loop {
         if s >= n {
             if avail {
-                cost += costs.tok(b, s - 1, 1, 0);
+                cost += costs.lcost(b, s - 1);
                 toks.push(Tok { pos: (s - 1) as u32, len: 1, dist: 0 });
             }
             return (cost, n);
@@ -195,13 +584,10 @@ fn parse(
                 if s - c > MAX_DIST {
                     break;
                 }
-                if best < maxl && (b[c + best] != b[s + best] || b[c] != b[s]) {
+                if best < maxl && (b.at(c + best) != b.at(s + best) || b.at(c) != b.at(s)) {
                     continue;
                 }
-                let mut l = 0;
-                while l < maxl && b[c + l] == b[s + l] {
-                    l += 1;
-                }
+                let l = b.common(c, s, maxl);
                 if l > best {
                     best = l;
                     match_start = c;
@@ -218,16 +604,16 @@ fn parse(
         if prev_len >= MIN_MATCH && match_len <= prev_len {
             let p = s - 1;
             let d = p - prev_start;
-            cost += costs.tok(b, p, prev_len, d);
-            toks.push(Tok { pos: p as u32, len: prev_len as u16, dist: d as u16 });
+            cost += costs.mcost(prev_len, d, Run::default());
+            toks.push(Tok { pos: p as u32, len: prev_len as u16, dist: d as u32 });
             s = p + prev_len;
             avail = false;
             match_len = MIN_MATCH - 1;
-            if stop(s) {
+            if stop(s, d) {
                 return (cost, s);
             }
         } else if avail {
-            cost += costs.tok(b, s - 1, 1, 0);
+            cost += costs.lcost(b, s - 1);
             toks.push(Tok { pos: (s - 1) as u32, len: 1, dist: 0 });
             s += 1;
         } else {
@@ -237,8 +623,109 @@ fn parse(
     }
 }
 
+/// A Brotli-like parse: the same one-step lazy matching, but matches are chosen by bits saved (a far match must be
+/// longer to win), the last distance is tried first and may give a match of 2 bytes, and the window is the whole
+/// text before.
+#[allow(clippy::too_many_arguments)]
+fn parse_brotli<T: Text + ?Sized>(
+    b: &T,
+    start: usize,
+    end: usize,
+    costs: &Costs,
+    toks: &mut Vec<Tok>,
+    chain: &mut dyn FnMut(usize, usize, &mut Vec<u32>),
+    stop: &mut dyn FnMut(usize, usize) -> bool,
+    run0: Run,
+) -> (f64, usize) {
+    let n = end.min(b.tlen());
+    let (chain_len, lazy, nice, skip, _, _) = br_params();
+    let mut s = start;
+    let mut run = Run { last: run0.last, lits: 0 };
+    // pending match found at s - 1: (len, dist, gain)
+    let mut pend: Option<(usize, usize, f64)> = None;
+    let mut avail = false;
+    let mut cost = 0f64;
+    let mut cands: Vec<u32> = Vec::with_capacity(chain_len);
+    loop {
+        if s >= n {
+            if avail {
+                cost += costs.price(b, &Tok { pos: (s - 1) as u32, len: 1, dist: 0 }, &mut run);
+                toks.push(Tok { pos: (s - 1) as u32, len: 1, dist: 0 });
+            }
+            return (cost, n);
+        }
+        let mut cur: Option<(usize, usize, f64)> = None;
+        if pend.map_or(true, |p| p.0 < skip) {
+            let maxl = MAX_MATCH.min(n - s);
+            let (mut bl, mut bg) = (1usize, 0f64);
+            let mut bd = 0usize;
+            if run.last > 0 && run.last <= s && maxl >= 2 {
+                let l = b.common(s - run.last, s, maxl);
+                if l >= 2 {
+                    let g = costs.gain(l, run.last, run);
+                    if g > bg {
+                        (bl, bg, bd) = (l, g, run.last);
+                    }
+                }
+            }
+            if s + MIN_MATCH <= n && bl < maxl {
+                cands.clear();
+                chain(s, h3(b, s), &mut cands);
+                for &c in cands.iter() {
+                    let c = c as usize;
+                    let d = s - c;
+                    if bl >= 2 && bl < maxl && b.at(c + bl) != b.at(s + bl) {
+                        continue;
+                    }
+                    let l = b.common(c, s, maxl);
+                    let need = if bl >= 2 { bl + 1 } else { MIN_MATCH };
+                    if l >= need {
+                        let g = costs.gain(l, d, run);
+                        if g > bg {
+                            (bl, bg, bd) = (l, g, d);
+                        }
+                    }
+                    if l >= maxl || l >= nice {
+                        break;
+                    }
+                }
+            }
+            if bg > 0.0 {
+                cur = Some((bl, bd, bg));
+            }
+        }
+        match pend {
+            Some(p) if cur.map_or(true, |c| p.2 + lazy >= c.2) => {
+                let pos = s - 1;
+                let tk = Tok { pos: pos as u32, len: p.0 as u16, dist: p.1 as u32 };
+                cost += costs.price(b, &tk, &mut run);
+                toks.push(tk);
+                s = pos + p.0;
+                avail = false;
+                pend = None;
+                if stop(s, p.1) {
+                    return (cost, s);
+                }
+            }
+            _ if avail => {
+                let tk = Tok { pos: (s - 1) as u32, len: 1, dist: 0 };
+                cost += costs.price(b, &tk, &mut run);
+                toks.push(tk);
+                pend = cur;
+                s += 1;
+            }
+            _ => {
+                avail = true;
+                pend = cur;
+                s += 1;
+            }
+        }
+    }
+}
+
 /// The current output text, its index and its baseline parse.
 struct State {
+    mode: Mode,
     t: Vec<u8>,
     index: Index,
     /// 3-byte strings written since the index was built (same-length renames), by hash, in text order.
@@ -251,11 +738,12 @@ struct State {
     readers: Vec<(u32, u32, u32, u32)>,
 }
 
-fn base_chain(index: &Index, s: usize, h: usize, out: &mut Vec<u32>) {
+fn base_chain(index: &Index, mode: Mode, s: usize, h: usize, out: &mut Vec<u32>) {
     let g = index.group(h);
     let k = g.partition_point(|&p| (p as usize) < s);
+    let (md, ch) = (mode.max_dist(), mode.chain());
     for &p in g[..k].iter().rev() {
-        if s - p as usize > MAX_DIST || out.len() >= CHAIN {
+        if s - p as usize > md || out.len() >= ch {
             break;
         }
         out.push(p);
@@ -263,15 +751,35 @@ fn base_chain(index: &Index, s: usize, h: usize, out: &mut Vec<u32>) {
 }
 
 impl State {
-    fn new(t: Vec<u8>, costs: Option<Costs>) -> State {
+    fn new(mode: Mode, t: Vec<u8>, costs: Option<Costs>) -> State {
         let index = Index::build(&t);
         let mut toks = Vec::new();
         // The first parse uses flat costs only to have token statistics; costs come from its tokens.
-        let flat = Costs { lit: [8.0; 256], len: vec![8.0; MAX_MATCH + 1], dist: [5.0; 30] };
+        // In Brotli mode the costs also steer the parse, so it is parsed again with them (SHIBOMI_BR_ITER times).
+        let flat = Costs::flat(mode);
         let c0 = costs.as_ref().unwrap_or(&flat);
-        parse(&t, 0, t.len(), c0, &mut toks, &mut |s, h, o| base_chain(&index, s, h, o), &mut |_| false);
-        let costs = costs.unwrap_or_else(|| Costs::from_tokens(&t, &toks));
+        let full = |c: &Costs, toks: &mut Vec<Tok>| {
+            toks.clear();
+            parse(&t[..], 0, t.len(), c, toks, &mut |s, h, o| base_chain(&index, mode, s, h, o), &mut |_, _| false, Run::default());
+        };
+        full(c0, &mut toks);
+        let costs = match costs {
+            Some(c) => c,
+            None => {
+                let mut c = Costs::from_tokens(mode, &t, &toks);
+                if mode == Mode::Brotli {
+                    for it in 0..env("SHIBOMI_BR_ITER", 1) {
+                        full(&c, &mut toks);
+                        if it + 1 < env("SHIBOMI_BR_ITER", 1) {
+                            c = Costs::from_tokens(mode, &t, &toks);
+                        }
+                    }
+                }
+                c
+            }
+        };
         let mut st = State {
+            mode,
             t,
             index,
             overlay: HashMap::new(),
@@ -286,14 +794,28 @@ impl State {
     /// token costs and readers from scratch
     fn derive(&mut self) {
         let mut acc = 0f64;
+        let mut run = Run::default();
         self.tcum = Vec::with_capacity(self.toks.len() + 1);
         for k in &self.toks {
             self.tcum.push(acc);
-            acc += self.costs.tok(&self.t, k.pos as usize, k.len as usize, k.dist as usize);
+            acc += self.costs.price(&self.t[..], k, &mut run);
         }
         self.tcum.push(acc);
         self.readers = self.toks.iter().filter(|k| k.len > 1).map(reader).collect();
         self.readers.sort_unstable();
+    }
+    /// Distance of the last match before p, at a fresh state p (Brotli's repeat distance there).
+    fn last_at(&self, p: usize) -> usize {
+        if self.mode == Mode::Deflate || p == 0 {
+            return 0;
+        }
+        let k = if p >= self.t.len() { self.toks.len() } else { self.toks.partition_point(|k| (k.pos as usize) < p) };
+        for tk in self.toks[..k].iter().rev().take(4096) {
+            if tk.len > 1 {
+                return tk.dist as usize;
+            }
+        }
+        0
     }
     /// index of the last token starting at or before p
     fn tok_at(&self, p: usize) -> usize {
@@ -378,7 +900,7 @@ impl State {
                 let pos = sh.next(&mut cur, tk.pos as usize) as u32;
                 let dist = if tk.len > 1 {
                     let src = sh.map(tk.pos as usize - tk.dist as usize) as u32;
-                    (pos - src).clamp(1, u16::MAX as u32) as u16
+                    (pos - src).max(1)
                 } else {
                     tk.dist
                 };
@@ -407,10 +929,11 @@ impl State {
                 }
                 k += 1;
             }
+            let mut run = Run { last: if self.mode == Mode::Brotli { last_of(toks) } else { 0 }, lits: 0 };
             for tk in &w.toks {
                 toks.push(*tk);
                 tc.push(acc);
-                acc += self.costs.tok(&self.t, tk.pos as usize, tk.len as usize, tk.dist as usize);
+                acc += self.costs.price(&self.t[..], tk, &mut run);
                 if tk.len > 1 {
                     new_readers.push(reader(tk));
                 }
@@ -457,8 +980,12 @@ impl State {
 }
 
 thread_local!(pub static RT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
+/// distance of the last match in a token list
+fn last_of(toks: &[Tok]) -> usize {
+    toks.iter().rev().take(4096).find(|k| k.len > 1).map_or(0, |k| k.dist as usize)
+}
 fn reader(k: &Tok) -> (u32, u32, u32, u32) {
-    let s = k.pos - k.dist as u32;
+    let s = k.pos - k.dist;
     (s, s + k.len as u32, k.pos, k.pos + k.len as u32)
 }
 
@@ -512,7 +1039,11 @@ struct Trial {
 fn move_trial(st: &State, occ: &[(usize, usize)], pieces: &[Vec<u8>], keep: bool, extra: &[(usize, usize)]) -> Trial {
     let mut tr = trial_ex(st, occ, pieces, keep, extra);
     let sh = Shift::new(occ, pieces);
-    let mut ranges: Vec<(usize, usize)> = occ.iter().map(|o| (o.0, (o.1 + MAX_DIST).min(st.t.len()))).collect();
+    let reach = match st.mode {
+        Mode::Deflate => MAX_DIST,
+        Mode::Brotli => env("SHIBOMI_BR_MOVE_RANGE", 1 << 18),
+    };
+    let mut ranges: Vec<(usize, usize)> = occ.iter().map(|o| (o.0, (o.1 + reach).min(st.t.len()))).collect();
     ranges.sort();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for r in ranges {
@@ -576,8 +1107,14 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
     }
     let t = &st.t;
     let n = t.len();
+    let md = st.mode.max_dist();
+    let chain_len = st.mode.chain();
     let s0 = st.fresh_floor(occ[0].0);
-    let lo = s0.saturating_sub(WSIZE);
+    // Deflate: matches reach no further back than the window before the first occurrence (as before Brotli mode).
+    let floor = match st.mode {
+        Mode::Deflate => s0.saturating_sub(WSIZE),
+        Mode::Brotli => 0,
+    };
     let inside = |x: usize, e: usize| {
         let k = occ.partition_point(|o| o.1 <= x);
         k < occ.len() && occ[k].0 < e
@@ -602,13 +1139,13 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
             x.extend_from_slice(&t[a - 3..a]);
             x.extend_from_slice(&new_pieces[k]);
             x.extend_from_slice(&t[e..e + 3]);
-            let h = h3(&x, 0);
+            let h = h3(&x[..], 0);
             let mut found = 0;
             let look = |list: &[u32], found: &mut usize, hot: &mut Vec<(usize, usize, Option<usize>)>| {
                 let from = list.partition_point(|&q| (q as usize) <= e);
                 for &q in &list[from..] {
                     let q = q as usize;
-                    if q > e + MAX_DIST || *found >= PARTNERS {
+                    if q > e + md || *found >= PARTNERS {
                         break;
                     }
                     if q + x.len() <= n && t[q..q + x.len()] == x[..] && !inside(q, q + x.len()) {
@@ -631,29 +1168,33 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
     hot.sort_by_key(|h| (h.0, h.1));
     let max_end = hot.iter().map(|h| h.1).max().unwrap();
     let hi = (max_end + MAXW + 2 * MAX_MATCH).min(n);
-    // Candidate text over [lo, hi) and the position maps.
-    let mut b: Vec<u8> = Vec::with_capacity(hi - lo + 64);
+    // Candidate text: the current text up to the first occurrence, then a copy with the new pieces up to hi.
+    // Positions in it ("b coordinates") are positions in the whole candidate text.
+    let lo = occ[0].0.min(hi);
+    let mut tail: Vec<u8> = Vec::with_capacity(hi - lo + 64);
     let mut occ_b: Vec<(usize, usize)> = Vec::with_capacity(occ.len());
     let mut p = lo;
     for (k, &(a, e)) in occ.iter().enumerate() {
         if a >= hi {
             break;
         }
-        b.extend_from_slice(&t[p..a]);
-        let ab = b.len();
-        b.extend_from_slice(&new_pieces[k]);
-        occ_b.push((ab, b.len()));
+        tail.extend_from_slice(&t[p..a]);
+        let ab = lo + tail.len();
+        tail.extend_from_slice(&new_pieces[k]);
+        occ_b.push((ab, lo + tail.len()));
         p = e;
     }
     if p < hi {
-        b.extend_from_slice(&t[p..hi]);
+        tail.extend_from_slice(&t[p..hi]);
     }
+    let b = Virt { t, lo, tail };
+    let blen = b.tlen();
     let m_in = occ_b.len();
     // t -> b; None inside an occurrence
     let t2b = |x: usize| -> Option<usize> {
         let k = occ[..m_in].partition_point(|o| o.0 <= x);
         if k == 0 {
-            return Some(x - lo);
+            return Some(x);
         }
         let (a, e) = occ[k - 1];
         if x == a && a < e {
@@ -667,7 +1208,7 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
     let b2t = |x: usize| -> Option<usize> {
         let k = occ_b.partition_point(|o| o.0 <= x);
         if k == 0 {
-            return Some(x + lo);
+            return Some(x);
         }
         let (a, e) = occ_b[k - 1];
         if x == a {
@@ -682,7 +1223,7 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
     let mut local: HashMap<usize, Vec<u32>> = HashMap::new();
     for &(a, e) in &occ_b {
         for q in a.saturating_sub(2)..e {
-            if q + 2 < b.len() {
+            if q + 2 < blen {
                 local.entry(h3(&b, q)).or_default().push(q as u32);
             }
         }
@@ -697,20 +1238,27 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
             }
         };
         let mut srcs: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let key = [b.at(s), b.at(s + 1), b.at(s + 2)];
         let collect = |list: &[u32], dst: &mut Vec<u32>| {
             let k = list.partition_point(|&q| (q as usize) < st_lim);
-            for &q in list[..k].iter().rev() {
+            // Brotli: look at most chain_len entries, as the baseline's chain does (the whole-file window would
+            // otherwise walk a hash group all the way back)
+            let walk = if st.mode == Mode::Brotli { br_params().4 } else { usize::MAX };
+            for &q in list[..k].iter().rev().take(walk) {
                 let q = q as usize;
-                if q < lo {
+                if q < floor {
                     break;
                 }
-                if let Some(qb) = t2b(q) {
-                    if s - qb > MAX_DIST {
+                // before the first occurrence the candidate text is the current text
+                let qb = if q < lo { Some(q) } else { t2b(q) };
+                if let Some(qb) = qb {
+                    if s - qb > md {
                         break;
                     }
-                    if qb + 2 < b.len() && b[qb] == b[s] && b[qb + 1] == b[s + 1] && b[qb + 2] == b[s + 2] {
+                    let same = if qb + 2 < lo { t[qb..qb + 3] == key } else { qb + 2 < blen && [b.at(qb), b.at(qb + 1), b.at(qb + 2)] == key };
+                    if same {
                         dst.push(qb as u32);
-                        if dst.len() >= CHAIN {
+                        if dst.len() >= chain_len {
                             break;
                         }
                     }
@@ -724,7 +1272,7 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
         if let Some(l) = local.get(&h) {
             let k = l.partition_point(|&q| (q as usize) < s);
             for &q in l[..k].iter().rev() {
-                if s - q as usize > MAX_DIST {
+                if s - q as usize > md {
                     break;
                 }
                 srcs[2].push(q);
@@ -733,7 +1281,7 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
         // merge, nearest first, without duplicates
         let (mut i0, mut i1, mut i2) = (0, 0, 0);
         let mut last = u32::MAX;
-        while out.len() < CHAIN {
+        while out.len() < chain_len {
             let v0 = srcs[0].get(i0).copied();
             let v1 = srcs[1].get(i1).copied();
             let v2 = srcs[2].get(i2).copied();
@@ -788,7 +1336,7 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
         let mut mm = m;
         let mut need = hb[m].2;
         let mut sync_t = usize::MAX;
-        let mut stop = |pb: usize| -> bool {
+        let mut stop = |pb: usize, last: usize| -> bool {
             let Some(pt) = b2t(pb) else { return false };
             while mm + 1 < nh && wstart(mm + 1) <= pt {
                 mm += 1;
@@ -797,20 +1345,26 @@ fn trial_ex(st: &State, occ: &[(usize, usize)], new_pieces: &[Vec<u8>], keep: bo
             if pb < need + MINW {
                 return false;
             }
-            if st.fresh(pt) || pb > need + MAXW {
+            if (st.fresh(pt) && (st.mode == Mode::Deflate || st.last_at(pt) == last)) || pb > need + MAXW {
+                if pb > need + MAXW {
+                    OVERRUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 sync_t = pt;
                 return true;
             }
             false
         };
-        let (cost, endb) = parse(&b, s_b, b.len(), &st.costs, &mut toks, &mut chain, &mut stop);
+        let run = Run { last: st.last_at(s_t), lits: 0 };
+        let (cost, endb) = parse(&b, s_b, blen, &st.costs, &mut toks, &mut chain, &mut stop, run);
+        PARSED.fetch_add(endb - s_b, std::sync::atomic::Ordering::Relaxed);
+        WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if sync_t == usize::MAX {
             sync_t = b2t(endb).unwrap_or(n).min(n);
         }
         delta += cost - (st.cum(sync_t) - st.cum(s_t));
         spans.push((s_t, sync_t));
         if keep {
-            windows.push(Window { s_t, sync_t, toks: toks.iter().map(|k| Tok { pos: k.pos + lo as u32, ..*k }).collect() });
+            windows.push(Window { s_t, sync_t, toks: toks.clone() });
         }
         m = mm + 1;
         while m < nh && wstart(m) < sync_t {
@@ -860,11 +1414,16 @@ fn pieces_for(a: &Analysis, i: usize, name: &str) -> Vec<Vec<u8>> {
 
 pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
     let t0 = Instant::now();
+    let target = opts.target;
+    let modes = target.modes();
     let nl = crate::analyze::name_list(&a.free, 4000);
     let mut names: Vec<String> = start.to_vec();
-    let whole = |names: &[String]| gzip_size(&emit(a, names), opts.level);
-    let initial = whole(&names);
-    let (mut best, mut best_names) = (initial, names.clone());
+    let whole = |names: &[String]| target.sizes(&emit(a, names));
+    let init_sizes = whole(&names);
+    let initial: usize = init_sizes.iter().sum();
+    let limit = opts.limit.as_deref();
+    let mut best: Option<(Vec<usize>, Vec<String>)> =
+        if target.better(&init_sizes, None, limit) { Some((init_sizes.clone(), names.clone())) } else { None };
     let (mut tries, mut passes) = (0usize, 0usize);
     let span: Vec<usize> = a
         .bindings
@@ -879,8 +1438,9 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
         (0..a.bindings.len()).filter(|&i| a.bindings[i].fixed.is_none() && span[i] < 200000).collect();
     order.sort_by(|&x, &y| a.bindings[y].refs.cmp(&a.bindings[x].refs).then(x.cmp(&y)));
     let mut pass_log = Vec::new();
-    // Hybrid: the model ranks the candidates, real zlib (as in search.rs) checks the current name and the top `topk`.
-    let topk = env("SHIBOMI_TOPK", 0);
+    // Hybrid (gzip only): the model ranks the candidates, real zlib (as in search.rs) checks the current name and
+    // the top `topk`.
+    let topk = if target == Target::Gzip { env("SHIBOMI_TOPK", 0) } else { 0 };
     let r = crate::search::Renderer::new(a);
     let len = a.code.len();
     let mut zspan = vec![(0usize, 0usize); a.bindings.len()];
@@ -894,12 +1454,33 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
     let mut acc_ms = 0f64;
     let mut prof = [0f64; 8];
     let check = std::env::var("SHIBOMI_CHECK").is_ok();
+    // The whole-file size of a pass's result is measured on its own thread while the next pass runs (the search
+    // does not depend on it; only the choice of the best pass does).
+    std::thread::scope(|sc| {
+    let mut pending: Option<(std::thread::ScopedJoinHandle<'_, Vec<usize>>, Vec<String>, usize, usize)> = None;
+    let settle = |p: (std::thread::ScopedJoinHandle<'_, Vec<usize>>, Vec<String>, usize, usize),
+                      best: &mut Option<(Vec<usize>, Vec<String>)>,
+                      pass_log: &mut Vec<(usize, usize, usize, u128)>| {
+        let (h, nm, pass, changed) = p;
+        let now = h.join().expect("size thread");
+        if target.better(&now, best.as_ref().map(|b| &b.0[..]), limit) {
+            *best = Some((now.clone(), nm));
+        }
+        pass_log.push((pass, now.iter().sum(), changed, t0.elapsed().as_millis()));
+    };
     while passes < opts.max_passes {
         passes += 1;
-        let mut st = State::new(emit(a, &names), None);
+        let text = emit(a, &names);
+        let tn = Instant::now();
+        let mut sts: Vec<State> = if modes.len() == 1 {
+            vec![State::new(modes[0], text, None)]
+        } else {
+            modes.par_iter().map(|&m| State::new(m, text.clone(), None)).collect()
+        };
+        prof[2] += tn.elapsed().as_secs_f64() * 1e3;
         let mut opos = occ_positions(a, &names);
         if passes == 1 && env("SHIBOMI_DIAG", 0) > 0 {
-            diag(a, &names, &st, &opos, &order, &nl, opts, env("SHIBOMI_DIAG", 0));
+            diag(a, &names, &sts[0], &opos, &order, &nl, opts, env("SHIBOMI_DIAG", 0));
             std::process::exit(0);
         }
         let mut changed = 0;
@@ -928,17 +1509,29 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             }
             tries += cands.len() - 1;
             let occ = &opos[i];
-            let est = |c: &&str| trial(&st, occ, &pieces_for(a, i, c), false).delta;
-            let ds: Vec<f64> =
+            let est = |c: &&str| -> Option<f64> {
+                let p = pieces_for(a, i, c);
+                let tq = Instant::now();
+                let ds: Vec<f64> = sts.iter().map(|st| trial(st, occ, &p, false).delta).collect();
+                TRIAL_NS.fetch_add(tq.elapsed().as_nanos() as usize, std::sync::atomic::Ordering::Relaxed);
+                // the current name is the reference: its "delta" is the model's own noise
+                if *c == cur.as_str() { Some(ds.iter().sum()) } else { target.score(&ds) }
+            };
+            let ds: Vec<Option<f64>> =
                 if opts.parallel { cands.par_iter().map(est).collect() } else { cands.iter().map(est).collect() };
             let mut bk = 0;
             if topk == 0 {
+                let mut bd = ds[0].unwrap_or(0.0);
                 for k in 1..ds.len() {
-                    if ds[k] < ds[bk] - 1e-9 {
-                        bk = k;
+                    if let Some(d) = ds[k] {
+                        if d < bd - 1e-9 {
+                            bd = d;
+                            bk = k;
+                        }
                     }
                 }
             } else {
+                let ds: Vec<f64> = ds.iter().map(|d| d.unwrap_or(f64::INFINITY)).collect();
                 let mut rank: Vec<usize> = (1..ds.len()).collect();
                 rank.sort_by(|&x, &y| ds[x].partial_cmp(&ds[y]).unwrap().then(x.cmp(&y)));
                 rank.truncate(topk);
@@ -974,33 +1567,42 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             let new = cands[bk].to_string();
             let newp = pieces_for(a, i, &new);
             let ta = Instant::now();
-            let tr = trial(&st, occ, &newp, true);
-            prof[7] += ta.elapsed().as_secs_f64() * 1e3;
             names[i] = new;
-            let q0 = Instant::now();
-            let same_len = st.apply(occ, &newp, &tr.windows);
-            prof[0] += q0.elapsed().as_secs_f64() * 1e3;
+            let mut same_len = true;
+            for st in sts.iter_mut() {
+                let tr = trial(st, occ, &newp, true);
+                prof[7] += ta.elapsed().as_secs_f64() * 1e3;
+                let q0 = Instant::now();
+                same_len = st.apply(occ, &newp, &tr.windows);
+                prof[0] += q0.elapsed().as_secs_f64() * 1e3;
+            }
             let q1 = Instant::now();
             if same_len {
-                for o in opos[i].iter() {
-                    for q in o.0.saturating_sub(2)..o.1 {
-                        if q + 2 < st.t.len() {
-                            let h = h3(&st.t, q);
-                            let l = st.overlay.entry(h).or_default();
-                            let at = l.partition_point(|&x| (x as usize) < q);
-                            l.insert(at, q as u32);
+                since_rebuild += 1;
+                for st in sts.iter_mut() {
+                    for o in opos[i].iter() {
+                        for q in o.0.saturating_sub(2)..o.1 {
+                            if q + 2 < st.t.len() {
+                                let h = h3(&st.t[..], q);
+                                let l = st.overlay.entry(h).or_default();
+                                let at = l.partition_point(|&x| (x as usize) < q);
+                                l.insert(at, q as u32);
+                            }
                         }
                     }
+                    if since_rebuild >= 256 {
+                        st.index = Index::build(&st.t);
+                        st.overlay.clear();
+                    }
                 }
-                since_rebuild += 1;
                 if since_rebuild >= 256 {
-                    st.index = Index::build(&st.t);
-                    st.overlay.clear();
                     since_rebuild = 0;
                 }
             } else {
-                st.index = Index::build(&st.t);
-                st.overlay.clear();
+                for st in sts.iter_mut() {
+                    st.index = Index::build(&st.t);
+                    st.overlay.clear();
+                }
                 since_rebuild = 0;
                 let sh = Shift::new(&opos[i], &newp);
                 let mine: Vec<(usize, usize)> =
@@ -1017,45 +1619,61 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
             }
             prof[1] += q1.elapsed().as_secs_f64() * 1e3;
             if check {
-                assert!(st.t == emit(a, &names), "text drift");
-                assert!(opos == occ_positions(a, &names), "occurrence drift");
-                let mut r2: Vec<_> = st.toks.iter().filter(|k| k.len > 1).map(reader).collect();
-                r2.sort_unstable();
-                if r2 != st.readers {
-                    let extra: Vec<_> = st.readers.iter().filter(|r| r2.binary_search(r).is_err()).take(5).collect();
-                    let missing: Vec<_> = r2.iter().filter(|r| st.readers.binary_search(r).is_err()).take(5).collect();
-                    panic!("readers drift {} vs {} extra {:?} missing {:?} same_len {}", st.readers.len(), r2.len(), extra, missing, same_len);
+                for st in &sts {
+                    assert!(st.t == emit(a, &names), "text drift");
+                    let mut r2: Vec<_> = st.toks.iter().filter(|k| k.len > 1).map(reader).collect();
+                    r2.sort_unstable();
+                    if r2 != st.readers {
+                        let extra: Vec<_> = st.readers.iter().filter(|r| r2.binary_search(r).is_err()).take(5).collect();
+                        let missing: Vec<_> = r2.iter().filter(|r| st.readers.binary_search(r).is_err()).take(5).collect();
+                        panic!("readers drift {} vs {} extra {:?} missing {:?} same_len {}", st.readers.len(), r2.len(), extra, missing, same_len);
+                    }
                 }
+                assert!(opos == occ_positions(a, &names), "occurrence drift");
             }
             acc_ms += ta.elapsed().as_secs_f64() * 1000.0;
         }
-        let now = whole(&names);
-        if now < best {
-            best = now;
-            best_names = names.clone();
+        let tw = Instant::now();
+        if let Some(p) = pending.take() {
+            settle(p, &mut best, &mut pass_log);
         }
+        let snap = names.clone();
+        let text = emit(a, &snap);
+        pending = Some((sc.spawn(move || target.sizes(&text)), snap, passes, changed));
+        prof[3] += tw.elapsed().as_secs_f64() * 1e3;
         if std::env::var("SHIBOMI_PROF").is_ok() {
-            eprintln!("readers {:.0} ms, n_readers {} ntoks {}", RT.with(|c| c.get()), st.readers.len(), st.toks.len());
+            eprintln!("readers {:.0} ms, n_readers {} ntoks {}", RT.with(|c| c.get()), sts[0].readers.len(), sts[0].toks.len());
             eprintln!("pass {passes}: accept {acc_ms:.0} ms of {} ms; prof {:?}", t0.elapsed().as_millis(), prof);
+            let w = WINDOWS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+            eprintln!("trial cpu {} ms", TRIAL_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000);
+            eprintln!("windows {w}, avg parsed {:.0} B, overrun {:.3}", PARSED.load(std::sync::atomic::Ordering::Relaxed) as f64 / w as f64, OVERRUN.load(std::sync::atomic::Ordering::Relaxed) as f64 / w as f64);
         }
-        pass_log.push((passes, now, changed, t0.elapsed().as_millis()));
         if changed == 0 {
             break;
         }
     }
-    Result { names: best_names, initial, size: best, passes, tries, ms: t0.elapsed().as_millis(), pass_log }
+    if let Some(p) = pending.take() {
+        settle(p, &mut best, &mut pass_log);
+    }
+    });
+    let (sizes, best_names) = match best {
+        Some(b) => b,
+        None => (vec![usize::MAX; modes.len()], start.to_vec()),
+    };
+    let size = if sizes.contains(&usize::MAX) { usize::MAX } else { sizes.iter().sum() };
+    Result { names: best_names, initial, size, sizes, passes, tries, ms: t0.elapsed().as_millis(), pass_log }
 }
 
 /// Model estimates against real compression for the first `count` bindings of the first pass.
 #[allow(clippy::too_many_arguments)]
 fn diag(a: &Analysis, names: &[String], st: &State, opos: &[Vec<(usize, usize)>], order: &[usize], nl: &[String], opts: &Opts, count: usize) {
-    let base = gzip_size(&emit(a, names), opts.level) as f64;
+    let base = st.mode.size(&emit(a, names)) as f64;
     let r = crate::search::Renderer::new(a);
     let len = a.code.len();
     let ratio = len as f64 / (emit(a, names).len().max(1)) as f64;
     let dict_back = ((opts.dict_size + 8000) as f64 * ratio).ceil() as usize;
     let ztail = (opts.tail as f64 * ratio).ceil() as usize;
-    let mut out = String::from("bind\trefs\tcand\tmodel\twide\ttrue\tlocal\n");
+    let mut out = String::from("bind\trefs\tcand\tmodel\twide\ttrue\tlocal\tcur\tname\n");
     for &i in order.iter().take(count) {
         let cur = names[i].clone();
         let used: HashSet<&str> = a.conf[i].iter().map(|&j| names[j as usize].as_str()).collect();
@@ -1097,8 +1715,8 @@ fn diag(a: &Analysis, names: &[String], st: &State, opos: &[Vec<(usize, usize)>]
                 WIDE.with(|w| w.set(false));
                 let mut nn = names.to_vec();
                 nn[i] = c.to_string();
-                let tr = gzip_size(&emit(a, &nn), opts.level) as f64 - base;
-                format!("{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\n", i, a.bindings[i].refs, k + 1, m, w, tr, local(c) - l0)
+                let tr = st.mode.size(&emit(a, &nn)) as f64 - base;
+                format!("{}\t{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\n", i, a.bindings[i].refs, k + 1, m, w, tr, local(c) - l0, cur, c)
             })
             .collect();
         for r in rows {
@@ -1121,6 +1739,7 @@ pub struct ShapeResult {
     pub orders: Vec<Vec<usize>>,
     pub initial: usize,
     pub size: usize,
+    pub sizes: Vec<usize>,
     pub passes: usize,
     pub tries: usize,
     pub moves: usize,
@@ -1153,12 +1772,14 @@ fn signature(t: &[u8]) -> [u32; SIG] {
 
 pub struct ShapeOpts {
     pub max_passes: usize,
+    #[allow(dead_code)] // gzip is measured at level 6 like the rename search
     pub level: u32,
     pub parallel: bool,
     /// most similar functions to try a function next to
     pub neighbors: usize,
     /// price a move by re-parsing the whole moved region (slow, for comparison)
     pub whole: bool,
+    pub target: Target,
 }
 
 /// Search site choices and function orders together. Each pass first tries to move every movable item next to its
@@ -1198,8 +1819,10 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                 .collect()
         })
         .collect();
-    let initial = gzip_size(text, opts.level);
-    let mut best = initial;
+    let target = opts.target;
+    let init_sizes = target.sizes(text);
+    let initial: usize = init_sizes.iter().sum();
+    let mut best = init_sizes.clone();
     let snapshot = |ipos: &Vec<Vec<usize>>| -> Vec<Vec<usize>> {
         ipos.iter()
             .map(|v| {
@@ -1210,14 +1833,16 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
             .collect()
     };
     let mut best_state = (choices.clone(), snapshot(&ipos));
-    let mut st = State::new(text.to_vec(), None);
+    let modes = target.modes();
+    let mut sts: Vec<State> = modes.par_iter().map(|&m| State::new(m, text.to_vec(), None)).collect();
     let (mut tries, mut passes, mut moves_total, mut changed_total) = (0usize, 0usize, 0usize, 0usize);
     let mut pass_log = Vec::new();
     let piece = |i: usize, k: usize| -> &[u8] { if k == 0 { &orig[i] } else { &sites[i].2[k - 1] } };
     while passes < opts.max_passes {
         passes += 1;
         if passes > 1 {
-            st = State::new(st.t.clone(), None);
+            let t = sts[0].t.clone();
+            sts = modes.par_iter().map(|&m| State::new(m, t.clone(), None)).collect();
         }
         // 1. moves
         let mut moves = 0;
@@ -1232,7 +1857,7 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                 let mut extras: Vec<(usize, usize)> = Vec::new(); // a neighbour that will follow f, to re-parse
                 for &j in &neigh[li][f] {
                     let (js, je) = (ipos[li][j], ipos[li][j] + ilen[li][j]);
-                    for (tp, ex) in [(js, (js, je.min(js + 8192))), (je, (je, (je + fl.min(4096)).min(st.t.len())))] {
+                    for (tp, ex) in [(js, (js, je.min(js + 8192))), (je, (je, (je + fl.min(4096)).min(sts[0].t.len())))] {
                         let r = if tp > fe { (fs, fe, tp) } else if tp < fs { (tp, fs, fe) } else { continue };
                         if !regions.contains(&r) {
                             regions.push(r);
@@ -1246,16 +1871,16 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                 tries += regions.len();
                 let rot = |&(a, m, c): &(usize, usize, usize)| -> Vec<u8> {
                     let mut v = Vec::with_capacity(c - a);
-                    v.extend_from_slice(&st.t[m..c]);
-                    v.extend_from_slice(&st.t[a..m]);
+                    v.extend_from_slice(&sts[0].t[m..c]);
+                    v.extend_from_slice(&sts[0].t[a..m]);
                     v
                 };
                 // a rotation moves the shorter part: delete it at its place and insert it at the other end
                 let edit = |&(a, m, c): &(usize, usize, usize)| -> (Vec<(usize, usize)>, Vec<Vec<u8>>) {
                     if !opts.whole && m - a <= c - m {
-                        (vec![(a, m), (c, c)], vec![Vec::new(), st.t[a..m].to_vec()])
+                        (vec![(a, m), (c, c)], vec![Vec::new(), sts[0].t[a..m].to_vec()])
                     } else if !opts.whole {
-                        (vec![(a, a), (m, c)], vec![st.t[m..c].to_vec(), Vec::new()])
+                        (vec![(a, a), (m, c)], vec![sts[0].t[m..c].to_vec(), Vec::new()])
                     } else {
                         (vec![(a, c)], vec![rot(&(a, m, c))])
                     }
@@ -1268,7 +1893,7 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                     }
                     if movew > 0 {
                         let (a, m, c) = regions[q];
-                        let n = st.t.len();
+                        let n = sts[0].t.len();
                         // text right after each edit point, where match distances change the most
                         if m - a <= c - m {
                             v.push((m, (m + movew).min(n)));
@@ -1281,10 +1906,14 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                     v.retain(|x| x.1 > x.0);
                     v
                 };
-                let est = |q: usize| {
+                let est = |q: usize| -> f64 {
                     let r = &regions[q];
                     let (o, p) = edit(r);
-                    if opts.whole { trial(&st, &o, &p, false).delta } else { move_trial(&st, &o, &p, false, &ex_of(q)).delta }
+                    let ds: Vec<f64> = sts
+                        .iter()
+                        .map(|st| if opts.whole { trial(st, &o, &p, false).delta } else { move_trial(st, &o, &p, false, &ex_of(q)).delta })
+                        .collect();
+                    target.score(&ds).unwrap_or(f64::INFINITY)
                 };
                 let ds: Vec<f64> = if opts.parallel { (0..regions.len()).into_par_iter().map(est).collect() } else { (0..regions.len()).map(est).collect() };
                 let mut bk = usize::MAX;
@@ -1300,10 +1929,13 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                 }
                 let (a, m, c) = regions[bk];
                 let (o, newp) = edit(&regions[bk]);
-                let tr = trial_ex(&st, &o, &newp, true, &ex_of(bk));
-                st.apply_exact(&o, &newp, &tr.windows);
-                st.index = Index::build(&st.t);
-                st.overlay.clear();
+                let ex = ex_of(bk);
+                for st in sts.iter_mut() {
+                    let tr = trial_ex(st, &o, &newp, true, &ex);
+                    st.apply_exact(&o, &newp, &tr.windows);
+                    st.index = Index::build(&st.t);
+                    st.overlay.clear();
+                }
                 let map = |x: usize| if x >= a && x < m { x + (c - m) } else if x >= m && x < c { x - (m - a) } else { x };
                 for v in ipos.iter_mut() {
                     for x in v.iter_mut() {
@@ -1329,7 +1961,11 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
                 continue;
             }
             tries += cands.len();
-            let est = |&k: &usize| trial(&st, &occ, &[piece(i, k).to_vec()], false).delta;
+            let est = |&k: &usize| -> f64 {
+                let p = [piece(i, k).to_vec()];
+                let ds: Vec<f64> = sts.iter().map(|st| trial(st, &occ, &p, false).delta).collect();
+                target.score(&ds).unwrap_or(f64::INFINITY)
+            };
             let ds: Vec<f64> = if opts.parallel && cands.len() > 2 { cands.par_iter().map(est).collect() } else { cands.iter().map(est).collect() };
             let mut bk = usize::MAX;
             let mut bd = -1e-9;
@@ -1344,20 +1980,24 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
             }
             let k = cands[bk];
             let newp = vec![piece(i, k).to_vec()];
-            let tr = trial(&st, &occ, &newp, true);
-            st.apply(&occ, &newp, &tr.windows);
-            for q in occ[0].0.saturating_sub(2)..occ[0].1 {
-                if q + 2 < st.t.len() {
-                    let h = h3(&st.t, q);
-                    let l = st.overlay.entry(h).or_default();
-                    let at = l.partition_point(|&x| (x as usize) < q);
-                    l.insert(at, q as u32);
+            since_rebuild += 1;
+            for st in sts.iter_mut() {
+                let tr = trial(st, &occ, &newp, true);
+                st.apply(&occ, &newp, &tr.windows);
+                for q in occ[0].0.saturating_sub(2)..occ[0].1 {
+                    if q + 2 < st.t.len() {
+                        let h = h3(&st.t[..], q);
+                        let l = st.overlay.entry(h).or_default();
+                        let at = l.partition_point(|&x| (x as usize) < q);
+                        l.insert(at, q as u32);
+                    }
+                }
+                if since_rebuild >= 256 {
+                    st.index = Index::build(&st.t);
+                    st.overlay.clear();
                 }
             }
-            since_rebuild += 1;
             if since_rebuild >= 256 {
-                st.index = Index::build(&st.t);
-                st.overlay.clear();
                 since_rebuild = 0;
             }
             choices[i] = k;
@@ -1365,12 +2005,12 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
         }
         moves_total += moves;
         changed_total += changed;
-        let now = gzip_size(&st.t, opts.level);
-        if now < best {
-            best = now;
+        let now = target.sizes(&sts[0].t);
+        if target.better(&now, Some(&best), Some(&init_sizes)) {
+            best = now.clone();
             best_state = (choices.clone(), snapshot(&ipos));
         }
-        pass_log.push((passes, now, moves, changed, t0.elapsed().as_millis()));
+        pass_log.push((passes, now.iter().sum(), moves, changed, t0.elapsed().as_millis()));
         if moves == 0 && changed == 0 {
             break;
         }
@@ -1379,7 +2019,8 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
         choices: best_state.0,
         orders: best_state.1,
         initial,
-        size: best,
+        size: best.iter().sum(),
+        sizes: best,
         passes,
         tries,
         moves: moves_total,

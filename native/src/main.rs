@@ -1,5 +1,5 @@
 //! shibomi-native <in.js> [-o out.js] [--source-type auto|module|script] [--passes N] [--candidates N]
-//!   [--starts input,frequency] [--threads N] [--serial] [--estimator model|zlib] [--names names.json]
+//!   [--starts input,frequency] [--threads N] [--serial] [--estimator model|zlib] [--target gzip|brotli|both] [--names names.json]
 //! `--names` writes the chosen name of every binding, in analysis order, as a JSON array of strings (the JS side uses
 //! it to write the file and its source map itself).
 //! `--estimator model` (default) prices names with the incremental DEFLATE model in model.rs; `zlib` compresses
@@ -37,6 +37,10 @@ fn main() {
     let estimator = opt("--estimator").unwrap_or_else(|| "model".into());
     let choices = opt("--choices");
     let choices_out = opt("--choices-out");
+    let target = model::Target::parse(&opt("--target").unwrap_or_else(|| "gzip".into()));
+    if target != model::Target::Gzip && estimator != "model" {
+        panic!("--estimator zlib only optimizes for gzip");
+    }
     let serial = if let Some(i) = args.iter().position(|a| a == "--serial") {
         args.remove(i);
         true
@@ -46,10 +50,18 @@ fn main() {
     if threads > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
     }
+    if args.first().map(|a| a == "--sizes").unwrap_or(false) {
+        // testing aid: gzip (level 6) and Brotli (q11) sizes of files, as the model's whole-file checks see them
+        for f in &args[1..] {
+            let t = std::fs::read(f).expect("read");
+            println!("{} {} {}", f, search::gzip_size(&t, 6), model::brotli_size(&t));
+        }
+        return;
+    }
     let file = args.first().expect("input file");
     let code = std::fs::read_to_string(file).expect("read");
     if let Some(p) = choices {
-        run_choices(&code, &p, choices_out.as_deref(), passes);
+        run_choices(&code, &p, choices_out.as_deref(), passes, target);
         return;
     }
 
@@ -73,7 +85,8 @@ fn main() {
         }
     }
     let input_names: Vec<String> = a.bindings.iter().map(|b| b.name.clone()).collect();
-    let input_size = search::gzip_size(a.code.as_bytes(), 6);
+    let input_sizes = target.sizes(a.code.as_bytes());
+    let input_size: usize = input_sizes.iter().sum();
     let jobs: Vec<(String, Vec<String>)> = starts
         .split(',')
         .map(|s| {
@@ -85,16 +98,18 @@ fn main() {
             (s.to_string(), n)
         })
         .collect();
-    let o = search::Opts { candidates, max_passes: passes, parallel: !serial, ..Default::default() };
+    let o = search::Opts { candidates, max_passes: passes, parallel: !serial, target, limit: Some(input_sizes.clone()), ..Default::default() };
     let run = |j: &(String, Vec<String>)| {
         if estimator == "model" { model::search_model(&a, &j.1, &o) } else { search::search(&a, &j.1, &o) }
     };
     let results: Vec<search::Result> =
         if serial { jobs.iter().map(run).collect() } else { jobs.par_iter().map(run).collect() };
     let mut best = (input_size, usize::MAX);
+    let mut best_sizes = input_sizes.clone();
     for (k, r) in results.iter().enumerate() {
-        if r.size < best.0 {
+        if r.sizes.len() == input_sizes.len() && target.better(&r.sizes, Some(&best_sizes), Some(&input_sizes)) {
             best = (r.size, k);
+            best_sizes = r.sizes.clone();
         }
     }
     let starts_json: Vec<String> = jobs
@@ -102,8 +117,8 @@ fn main() {
         .zip(&results)
         .map(|(j, r)| {
             format!(
-                "{{\"start\":\"{}\",\"size\":{},\"initial\":{},\"passes\":{},\"tries\":{},\"ms\":{},\"log\":{:?}}}",
-                j.0, r.size, r.initial, r.passes, r.tries, r.ms, r.pass_log
+                "{{\"start\":\"{}\",\"size\":{},\"sizes\":{:?},\"initial\":{},\"passes\":{},\"tries\":{},\"ms\":{},\"log\":{:?}}}",
+                j.0, r.size, r.sizes, r.initial, r.passes, r.tries, r.ms, r.pass_log
             )
         })
         .collect();
@@ -117,13 +132,15 @@ fn main() {
         std::fs::write(p, format!("[{}]", items.join(","))).expect("write names");
     }
     eprintln!(
-        "{{\"module\":{},\"bindings\":{},\"fixed\":{:?},\"analyzeMs\":{},\"input\":{},\"output\":{},\"bestStart\":\"{}\",\"totalMs\":{},\"starts\":[{}]}}",
+        "{{\"module\":{},\"bindings\":{},\"fixed\":{:?},\"analyzeMs\":{},\"input\":{},\"output\":{},\"inputSizes\":{:?},\"outputSizes\":{:?},\"bestStart\":\"{}\",\"totalMs\":{},\"starts\":[{}]}}",
         a.module,
         a.bindings.len(),
         fixed,
         t_an,
         input_size,
         best.0,
+        input_sizes,
+        best_sizes,
         if best.1 == usize::MAX { "none" } else { &jobs[best.1].0 },
         t0.elapsed().as_millis(),
         starts_json.join(",")
@@ -134,7 +151,7 @@ fn main() {
 /// (byte offsets; every alternative as long as the text it replaces; a list's items are consecutive). Writes
 /// `{"choices": [...], "orders": [[...], ...]}`: the chosen alternative of every site (0: unchanged) and the final
 /// order of every list's items.
-fn run_choices(code: &str, path: &str, out: Option<&str>, passes: usize) {
+fn run_choices(code: &str, path: &str, out: Option<&str>, passes: usize, target: model::Target) {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).expect("read sites")).expect("sites JSON");
     let text = code.as_bytes();
     let mut sites = Vec::new();
@@ -162,13 +179,13 @@ fn run_choices(code: &str, path: &str, out: Option<&str>, passes: usize) {
         }
     }
     let neighbors = std::env::var("SHIBOMI_NEIGHBORS").ok().and_then(|x| x.parse().ok()).unwrap_or(8);
-    let r = model::search_shape(text, &sites, &lists, &model::ShapeOpts { max_passes: passes, level: 6, parallel: true, neighbors, whole: std::env::var("SHIBOMI_WHOLE_MOVES").is_ok() });
+    let r = model::search_shape(text, &sites, &lists, &model::ShapeOpts { max_passes: passes, level: 6, parallel: true, neighbors, whole: std::env::var("SHIBOMI_WHOLE_MOVES").is_ok(), target });
     if let Some(p) = out {
         std::fs::write(p, serde_json::json!({ "choices": r.choices, "orders": r.orders }).to_string()).expect("write choices");
     }
     eprintln!(
-        "{{\"sites\":{},\"lists\":{},\"input\":{},\"output\":{},\"passes\":{},\"tries\":{},\"moves\":{},\"changed\":{},\"ms\":{},\"log\":{:?}}}",
-        sites.len(), lists.len(), r.initial, r.size, r.passes, r.tries, r.moves, r.changed, r.ms,
+        "{{\"sites\":{},\"lists\":{},\"input\":{},\"output\":{},\"outputSizes\":{:?},\"passes\":{},\"tries\":{},\"moves\":{},\"changed\":{},\"ms\":{},\"log\":{:?}}}",
+        sites.len(), lists.len(), r.initial, r.size, r.sizes, r.passes, r.tries, r.moves, r.changed, r.ms,
         r.pass_log.iter().map(|l| vec![l.0 as u128, l.1 as u128, l.2 as u128, l.3 as u128, l.4]).collect::<Vec<_>>()
     );
 }
