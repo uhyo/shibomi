@@ -1,0 +1,10 @@
+{"file":"rk-counter.min.js","target":"gzip","tag":"t150","input":11480,"output":11051,"best":"input","secs":451,"starts":{"input":[11051,77,150,true],"frequency":[11091,73,150,true],"terser":[11145,73,150,true]}}
+{"file":"rk-all.min.js","target":"gzip","tag":"t150","input":22446,"output":21335,"best":"frequency","secs":452,"starts":{"input":[21418,17,150,true],"frequency":[21335,16,150,true],"terser":[21420,17,150,true]}}
+{"file":"react.min.js","target":"gzip","tag":"t150","input":69046,"output":66936,"best":"input","secs":454,"starts":{"input":[66936,4,150,true],"frequency":[67109,4,150,true],"terser":[67178,4,150,true]}}
+{"file":"d3.min.js","target":"gzip","tag":"t150","input":95747,"output":91729,"best":"terser","secs":458,"starts":{"input":[92352,3,150,true],"frequency":[91979,2,150,true],"terser":[91729,3,150,true]}}
+{"file":"rk-ssr.min.js","target":"gzip","tag":"t150","input":9386,"output":9048,"best":"input","secs":450,"starts":{"input":[9048,126,150,true],"frequency":[9075,128,150,true],"terser":[9101,128,150,true]}}
+{"file":"lodash.min.js","target":"gzip","tag":"t150","input":30419,"output":29953,"best":"input","secs":453,"starts":{"input":[29953,5,150,true],"frequency":[30176,5,150,true],"terser":[30145,5,150,true]}}
+{"file":"zod.min.js","target":"gzip","tag":"t150","input":94971,"output":92589,"best":"input","secs":455,"starts":{"input":[92589,7,150,true],"frequency":[93346,7,150,true],"terser":[92677,7,150,true]}}
+{"file":"three.min.js","target":"gzip","tag":"t150","input":191712,"output":184000,"best":"terser","secs":459,"starts":{"input":[184780,4,150,true],"frequency":[184338,4,150,true],"terser":[184000,4,150,true]}}
+{"file":"preact.min.js","target":"gzip","tag":"t150","input":6417,"output":6189,"best":"frequency","secs":443,"starts":{"input":[6190,193,150,true],"frequency":[6189,228,150,true],"terser":[6197,215,142,true]}}
+{"file":"vue.min.js","target":"gzip","tag":"t150","input":48230,"output":45651,"best":"input","secs":452,"starts":{"input":[45651,5,150,true],"frequency":[45779,5,150,true],"terser":[45654,5,150,true]}}

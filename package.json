@@ -1,0 +1,32 @@
+{
+  "name": "shibomi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Prototype: rename local variables of an already-minified JS bundle so that it compresses better (gzip or brotli).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "shibomi": "./bin/shibomi.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.26.0",
+    "@babel/traverse": "^7.26.0",
+    "eslint-scope": "^8.2.0",
+    "espree": "^10.3.0"
+  },
+  "optionalDependencies": {
+    "terser": "^5.37.0"
+  }
+}
