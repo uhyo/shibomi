@@ -9,7 +9,7 @@ import { join } from 'node:path'
  * @param bin path of the shibomi-native executable
  * @returns {Promise<{ names: string[], ms: number }>}
  */
-export async function nativeNames(bin, code, { target = 'gzip', sourceType, starts = ['input', 'frequency'], maxPasses = 12, candidates = 10, threads } = {}) {
+export async function nativeNames(bin, code, { target = 'gzip', sourceType, starts = ['input', 'frequency'], maxPasses = 6, candidates = 10, threads } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'shibomi-'))
   try {
     const input = join(dir, 'in.js'), namesFile = join(dir, 'names.json')

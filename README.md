@@ -48,7 +48,7 @@ npx shibomi dist/bundle.min.js -o dist/bundle.shibomi.js
 | `--target <gzip\|brotli\|both>` | `gzip` | Compressor to optimize for. Use the one your server sends. `both` makes the sum of the two smaller and never lets either one grow; use it if you serve both. |
 | `--level <n>` | gzip 6, brotli 11 | Level to measure with. |
 | `--start <list>` | `input,frequency` | Starting names: `input` (the names already in the file), `frequency` (most-used variable gets the shortest name), `terser` (terser's mangler; needs the optional `terser` dependency). Each start is searched and the smallest verified result wins. |
-| `--passes <n>` | `12` | Most passes per start. More passes usually help a little more. |
+| `--passes <n>` | `6` (`12` with `--native off`) | Most passes per start. More passes usually help a little more. |
 | `--seconds <n>` | none | Also stop each start after this long. Makes the output depend on machine speed. |
 | `--candidates <n>` | `10` | Names tried per variable per pass. |
 | `--source-type <t>` | `auto` | `module` or `script`. `auto` treats a file with no `import`/`export` as a script and keeps its top-level names. Pass `module` for ES module bundles that have no exports. |

@@ -5,7 +5,7 @@ as `src/search.mjs`. It writes the renamed file; checking it is left to the JS v
 
 ```sh
 cargo build --release            # needs rustc 1.98 or newer (oxc 0.163)
-target/release/shibomi-native in.js -o out.js --source-type module [--passes 12] [--starts input,frequency]
+target/release/shibomi-native in.js -o out.js --source-type module [--passes 6] [--starts input,frequency]
                                  [--candidates 10] [--threads N] [--serial] [--dump analysis.txt] [--names names.json]
 ```
 
@@ -162,7 +162,7 @@ verified with `sameProgram`:
 | d3 | 90,198 | 88,495 (−1,703) | 28 → 43 s | 76,835 | 75,930 (−905) | 43 → 79 s |
 | three | 182,598 | 181,227 (−1,371) | 37 → 57 s | 149,219 | 148,390 (−829) | 71 → 117 s |
 
-At equal time, `--passes 6` with swaps takes about as long as 12 passes without and is smaller on all ten (for
+Since then the default is 6 passes (12 with `--estimator zlib`, which has no swaps). At equal time, `--passes 6` with swaps takes about as long as 12 passes without and is smaller on all ten (for
 example react 65,513, d3 88,649, three 181,356 gzip). Across five starts (`input`, `frequency`, `seed:1..3`) the whole
 range moves down (on eight of ten bundles the worst start with swaps beats the best start without), but the spread
 between starts does not narrow consistently: 0.1–1.0% of the gzip size before and after. Details: `bench/results.md`.

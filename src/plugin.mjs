@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path'
 import { rename } from './index.mjs'
 import { resolveNative } from './binary.mjs'
 
-const CACHE_VERSION = 2
+const CACHE_VERSION = 3
 const sourceTypeOf = (format) => (format === 'es' || format === 'esm' || format === 'module' ? 'module' : 'script')
 
 const matches = (pattern, name) => pattern === undefined ? true
@@ -29,7 +29,7 @@ const matches = (pattern, name) => pattern === undefined ? true
  * @param {'gzip'|'brotli'|'both'} [options.target] compressor to optimize for (default gzip; both: smaller in total, larger for neither)
  * @param {number} [options.level]
  * @param {string[]} [options.starts] default ['input', 'frequency']
- * @param {number} [options.passes] most passes per start (default 12)
+ * @param {number} [options.passes] most passes per start (default 6; 12 with native: false)
  * @param {number} [options.seconds] also stop each start after this long (makes builds depend on machine speed)
  * @param {number} [options.candidates]
  * @param {string|'auto'|false} [options.native] where the search runs (default 'auto': the prebuilt Rust binary

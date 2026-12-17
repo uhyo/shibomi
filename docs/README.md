@@ -43,13 +43,13 @@ size of each, pass after pass, so it takes much longer than a minifier. With the
 
 | Bundle (esbuild, minified) | Size | shibomi time | gzip before | gzip after |
 | --- | ---: | ---: | ---: | ---: |
-| preact | 16 KB | 1 s | 6,417 | 6,189 (−3.6%) |
-| lodash-es | 82 KB | 14 s | 30,419 | 29,232 (−3.9%) |
-| vue (with its compiler) | 133 KB | 15 s | 51,841 | 48,574 (−6.3%) |
-| react + react-dom | 223 KB | 19 s | 69,054 | 66,008 (−4.4%) |
-| d3 | 283 KB | 31 s | 95,747 | 90,198 (−5.8%) |
-| zod | 458 KB | 19 s | 94,971 | 92,284 (−2.8%) |
-| three | 749 KB | 39 s | 191,712 | 182,598 (−4.8%) |
+| preact | 16 KB | 1 s | 6,417 | 6,133 (−4.4%) |
+| lodash-es | 82 KB | 11 s | 30,419 | 29,113 (−4.3%) |
+| vue | 124 KB | 11 s | 48,230 | 44,636 (−7.5%) |
+| react + react-dom | 223 KB | 16 s | 69,046 | 65,513 (−5.1%) |
+| d3 | 283 KB | 24 s | 95,747 | 88,649 (−7.4%) |
+| zod | 458 KB | 13 s | 94,971 | 91,908 (−3.2%) |
+| three | 749 KB | 30 s | 191,712 | 181,356 (−5.4%) |
 
 The time depends on how many variables the code has more than on its size, and it grows on fewer cores. Three things
 keep it bearable:
@@ -161,7 +161,7 @@ All options are optional.
 | --- | --- | --- |
 | `target` | `'gzip'` | `'gzip'`, `'brotli'` or `'both'`. See [Gzip or Brotli](#gzip-or-brotli). |
 | `level` | gzip 6, Brotli 11 | The compression level to measure with. Set it if your server compresses at another level. |
-| `passes` | `12` | Most passes of the search. Fewer passes are faster and usually save a little less. |
+| `passes` | `6` (`12` with `native: false`) | Most passes of the search. Fewer passes are faster and usually save a little less. |
 | `seconds` | none | Also stop each start of the search after this many seconds. The output then depends on the machine's speed, so builds stop being reproducible, and the search runs in JavaScript, which is much slower per pass. Prefer `passes`. |
 | `include` | every `.js`, `.mjs` and `.cjs` chunk | Which chunks to rename: a file name (the whole name, as in the bundle, such as `'assets/index-B3x9.js'`), a RegExp, a function that takes the file name, or an array of these. |
 | `exclude` | none | Chunks to skip, in the same forms. |
@@ -203,7 +203,7 @@ npx shibomi dist/bundle.min.js -o dist/bundle.min.js
 | `-o, --output <file>` | stdout | Where to write. It may be the input file itself. |
 | `--target <gzip\|brotli\|both>` | `gzip` | As the plugin's `target`. |
 | `--level <n>` | gzip 6, Brotli 11 | As the plugin's `level`. |
-| `--passes <n>` | `12` | As the plugin's `passes`. |
+| `--passes <n>` | `6` (`12` with `--native off`) | As the plugin's `passes`. |
 | `--seconds <n>` | none | As the plugin's `seconds`. |
 | `--shape` | | As the plugin's `shape: true`. `--shape-kinds` and `--shape-passes` tune it. |
 | `--source-type <t>` | `auto` | `module` or `script`. `auto` treats a file with no `import` or `export` as a script, whose top-level names are global and are kept. Pass `module` for an ES module that happens to have neither. |

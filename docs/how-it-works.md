@@ -67,7 +67,8 @@ The search starts from a set of names (the *start*) and improves it pass by pass
    version so far is remembered, starting with the input itself. The estimate in step 2 is close but not perfect, so
    a pass can occasionally make the real size a little worse; the remembered best is what comes out. That is why the
    result is never larger than the input.
-4. Passes repeat until 12 have run (`passes`) or a pass changes nothing.
+4. Passes repeat until 6 have run (`passes`; 12 when the search runs in JavaScript, which has no swaps) or a pass
+   changes nothing.
 
 The order of the work is fixed: candidates of one binding are estimated in parallel, but the choice between them does
 not depend on which finishes first. The same input and options always give the same output, whatever the machine.

@@ -207,3 +207,24 @@ checks (jsdom) on lodash-es, zod, vue, preact, d3 and three gave the same result
 of their outputs (react was checked by `sameProgram` only). An earlier version of the swap moved a name that the input
 also used for a global onto another binding (vue, `seed:3`), which `sameProgram` caught; swaps now leave such names
 alone, with a unit test (`cargo test`). Output is the same with `--serial`, `--threads 2` and the default.
+
+### Default of 6 passes
+
+With swaps the default is now 6 passes (12 when the search runs in JavaScript, which has no swaps). Default CLI
+(`bin/shibomi.mjs`, native binary, verification included), same inputs, gzip / Brotli bytes and wall time:
+
+| bundle | gzip target | time | Brotli target | time |
+| --- | --- | --- | --- | --- |
+| riakuto Counter | 11,050 / 10,209 | 2.0 s | 11,143 / 10,185 | 1.6 s |
+| riakuto Counter SSR | 9,057 / 8,261 | 1.2 s | 9,101 / 8,241 | 1.1 s |
+| riakuto everything | 21,167 / 19,426 | 4.3 s | 21,239 / 19,342 | 4.2 s |
+| preact | 6,133 / 5,658 | 1.2 s | 6,182 / 5,659 | 1.0 s |
+| lodash-es | 29,113 / 26,090 | 10.5 s | 29,789 / 25,708 | 12.0 s |
+| vue | 44,636 / 40,773 | 11.5 s | 45,195 / 40,524 | 14.1 s |
+| react + react-dom | 65,513 / 57,429 | 15.6 s | 66,295 / 56,778 | 23.7 s |
+| zod | 91,908 / 76,193 | 13.3 s | 92,587 / 75,719 | 23.1 s |
+| d3 | 88,649 / 76,908 | 24.2 s | 90,415 / 75,969 | 38.1 s |
+| three | 181,356 / 149,914 | 30.4 s | 184,297 / 148,496 | 62.2 s |
+
+(The Brotli-target times are the binary alone.) Every bundle is smaller than with the old default of 12 passes
+without swaps, for its own target, in about the same time.

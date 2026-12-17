@@ -33,13 +33,15 @@ fn main() {
     };
     let out = opt("-o");
     let st = opt("--source-type").unwrap_or_else(|| "auto".into());
-    let passes: usize = opt("--passes").map_or(12, |v| v.parse().unwrap());
+    let passes_opt: Option<usize> = opt("--passes").map(|v| v.parse().unwrap());
     let candidates: usize = opt("--candidates").map_or(10, |v| v.parse().unwrap());
     let threads: usize = opt("--threads").map_or(0, |v| v.parse().unwrap());
     let starts = opt("--starts").unwrap_or_else(|| "input,frequency".into());
     let dump = opt("--dump");
     let names_out = opt("--names");
     let estimator = opt("--estimator").unwrap_or_else(|| "model".into());
+    // 6 passes with the model estimator (its name swaps make up for fewer passes), 12 with zlib, which has none.
+    let passes = passes_opt.unwrap_or(if estimator == "model" { 6 } else { 12 });
     let choices = opt("--choices");
     let choices_out = opt("--choices-out");
     let target = model::Target::parse(&opt("--target").unwrap_or_else(|| "gzip".into()));

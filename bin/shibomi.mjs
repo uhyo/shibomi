@@ -17,7 +17,7 @@ Options:
                           neither, measured at gzip 6 and Brotli 11) (default: gzip)
   --level <n>             Compression level to measure with, for gzip or brotli (default: gzip 6, brotli 11)
   --start <list>          Comma-separated starting points: input, frequency, terser (default: input,frequency)
-  --passes <n>            Most passes per start (default: 12). The output depends only on input and options.
+  --passes <n>            Most passes per start (default: 6; 12 with --native off). The output depends only on input and options.
   --seconds <n>           Also stop each start after this many seconds (makes the output depend on machine speed)
   --candidates <n>        Names tried per variable per pass (default: 10)
   --source-type <t>       auto, module or script (default: auto; in a script, top-level names are kept)
@@ -44,7 +44,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     output: { type: 'string', short: 'o' }, target: { type: 'string', default: 'gzip' }, level: { type: 'string' },
-    start: { type: 'string', default: 'input,frequency' }, passes: { type: 'string', default: '12' }, seconds: { type: 'string' },
+    start: { type: 'string', default: 'input,frequency' }, passes: { type: 'string' }, seconds: { type: 'string' },
     candidates: { type: 'string', default: '10' }, 'source-type': { type: 'string', default: 'auto' },
     'no-verify': { type: 'boolean', default: false }, 'source-map': { type: 'boolean', default: false },
     'input-source-map': { type: 'string' }, native: { type: 'string', default: 'auto' }, report: { type: 'boolean', default: false },
@@ -76,7 +76,7 @@ if (urlComment && !values['source-map']) console.error('note: the input has a so
 
 const result = await rename(input, {
   target: values.target, level: values.level === undefined ? undefined : +values.level,
-  starts: values.start.split(',').map((s) => s.trim()).filter(Boolean), maxPasses: +values.passes,
+  starts: values.start.split(',').map((s) => s.trim()).filter(Boolean), maxPasses: values.passes === undefined ? undefined : +values.passes,
   seconds: values.seconds === undefined ? Infinity : +values.seconds, candidates: +values.candidates,
   sourceType: values['source-type'], verify: !values['no-verify'], native: values.native,
   shape: values['shape-kinds'] ? values['shape-kinds'].split(',').map((s) => s.trim()).filter(Boolean) : values.shape,
