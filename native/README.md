@@ -62,7 +62,10 @@ Names tuned for one zlib keep most but not all of their gain under another: the 
 standard zlib, save 8–37% less (mostly 15–18%) than the standard-zlib outputs. The other way round, the JS outputs
 measured with standard zlib save about as much as the Rust ones on three (−6,618) and a little less elsewhere.
 
-## Experimental: incremental cost model (`--estimator model`)
+## Default estimator: incremental cost model (`--estimator model`)
+
+Since 2026-12-17 this is the default; `--estimator zlib` keeps the original method (the tables above use it).
+The JS CLI in the repository root still uses zlib.
 
 Instead of compressing each candidate with zlib, `src/model.rs` parses the file once the way zlib level 6 does
 (lazy matching, chain 128), prices tokens from whole-file frequencies, and for each candidate re-parses only small

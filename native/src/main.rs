@@ -1,5 +1,7 @@
 //! shibomi-native <in.js> [-o out.js] [--source-type auto|module|script] [--passes N] [--candidates N]
-//!   [--starts input,frequency] [--threads N] [--serial]
+//!   [--starts input,frequency] [--threads N] [--serial] [--estimator model|zlib]
+//! `--estimator model` (default) prices names with the incremental DEFLATE model in model.rs; `zlib` compresses
+//! each candidate's surroundings with real zlib (the original method, same as the JS version).
 //! Prints a JSON report on stderr. Verification is left to the JS side (src/verify.mjs).
 
 mod analyze;
@@ -24,7 +26,7 @@ fn main() {
     let threads: usize = opt("--threads").map_or(0, |v| v.parse().unwrap());
     let starts = opt("--starts").unwrap_or_else(|| "input,frequency".into());
     let dump = opt("--dump");
-    let estimator = opt("--estimator").unwrap_or_else(|| "zlib".into());
+    let estimator = opt("--estimator").unwrap_or_else(|| "model".into());
     let serial = if let Some(i) = args.iter().position(|a| a == "--serial") {
         args.remove(i);
         true
