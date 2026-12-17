@@ -27,6 +27,7 @@ const pkg = {
   files: [file],
   preferUnplugged: true,
 }
+if (main.license) copyFileSync(new URL('../LICENSE', import.meta.url), join(outDir, 'LICENSE'))
 writeFileSync(join(outDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
 writeFileSync(join(outDir, 'README.md'), `# ${p.pkg}\n\nThe ${p.os}-${p.cpu} binary of [shibomi](https://github.com/uhyo/shibomi)'s Rust search (Rust target \`${p.rust}\`).\nnpm installs it together with \`shibomi\` on matching machines; install \`shibomi\` instead of this package.\n`)
 console.log(`${p.pkg}@${main.version} in ${outDir}`)

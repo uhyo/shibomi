@@ -289,4 +289,4 @@ CI (`.github/workflows/ci.yml`) runs all of these on Linux x64 for every pull re
 
 ## License
 
-Not chosen yet.
+MIT. See [LICENSE](LICENSE).

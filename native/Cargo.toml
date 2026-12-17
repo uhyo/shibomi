@@ -3,6 +3,7 @@ name = "shibomi-native"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license = "MIT"
 description = "Native (Rust, oxc) prototype of shibomi's compression-guided renaming"
 
 [dependencies]
