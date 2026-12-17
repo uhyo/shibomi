@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -94,4 +94,29 @@ test('the cache gives the same output', async () => {
   assert.ok(readdirSync(cache).length > 0)
   await builders.rolldown(b, [shibomi({ cache, log: false, starts: ['frequency'], passes: 2 })])
   for (const f of jsFiles(a)) assert.equal(readFileSync(join(b, f), 'utf8'), readFileSync(join(a, f), 'utf8'))
+})
+
+const NATIVE = fileURLToPath(new URL('../native/target/release/shibomi-native', import.meta.url))
+test('rolldown with shape: same behavior, source maps still point at the same text', { skip: !existsSync(NATIVE) && 'native build missing' }, async () => {
+  const base = mkdtempSync(join(tmpdir(), 'shibomi-shape-base-')), out = mkdtempSync(join(tmpdir(), 'shibomi-shape-'))
+  await builders.rolldown(base, [])
+  await builders.rolldown(out, [shibomi({ cache: false, log: false, native: NATIVE, shape: true })])
+  const run = async (dir) => (await import(pathToFileURL(join(dir, entryOf(dir))).href)).run()
+  assert.equal(await run(out), 'total=20 / 10+0,10+1,11+2,13+3,16+4 (total=10) / n=8 mean=3.88 median=3.5 mode=1 sd=2.57 / AAAA,EAAE;;AACA')
+  // Tokens that are neither names nor operators (which renaming and shaping change) and that map to text spelled
+  // the same: the bundler's own map does not reach every token, so compare with the build without shibomi.
+  const mappedToSelf = (dir) => {
+    let n = 0
+    for (const f of jsFiles(dir)) {
+      const code = readFileSync(join(dir, f), 'utf8'), T = new TraceMap(readFileSync(join(dir, f + '.map'), 'utf8'))
+      for (const t of tokens(code)) {
+        if (t.type === 'Identifier' || t.type === 'Punctuator') continue
+        const p = originalPositionFor(T, { line: t.loc.start.line, column: t.loc.start.column })
+        if (p.source && sourceContentFor(T, p.source).split('\n')[p.line - 1].slice(p.column).startsWith(t.value)) n++
+      }
+    }
+    return n
+  }
+  const a = mappedToSelf(base), b = mappedToSelf(out)
+  assert.ok(a > 50 && b >= a, `${b} tokens map to their own text, ${a} without shibomi`)
 })

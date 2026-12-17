@@ -37,3 +37,32 @@ chosen for gzip make lodash-es 321 B larger under brotli).
 
 **Which start wins** varies: `input` for riakuto Counter, Counter SSR, lodash-es, vue, react, zod; `frequency` for
 riakuto everything and preact; `terser` for d3 and three. Differences between starts are up to 0.8%.
+
+## Shape changes (`--shape`)
+
+Each kind run alone on the esbuild output (`shape()`, 6 passes, 4 cores), before any renaming. Change in gzip level 6
+bytes / brotli 11 bytes, and time. "—" means the search kept the input (nothing smaller found).
+
+| Bundle | `order` | `eq` | `const` | `chain` | `branch` | `quote` | eq+const+chain+branch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| preact | −62 / −16, 0.6 s | — | −6 / −9 | — | −6 / 0 | — | −14 / −5 |
+| lodash-es | −668 / −119, 7.9 s | −26 / +73 | −12 / −19 | −9 / +15 | — | — | −47 / −29 |
+| vue | −491 / −289, 7.3 s | −10 / −53 | −4 / −21 | −7 / −141 | −21 / −6 | — | −44 / −23 |
+| react + react-dom | −940 / −240, 15.8 s | −67 / +149 | −15 / +55 | −69 / +14 | −92 / +39 | −3 / +16 | −223 / +63 |
+| zod | −1,012 / −305, 9.8 s | −13 / +96 | −1 / +22 | −3 / −20 | −16 / +8 | −1 / −33 | −37 / +59 |
+| d3 | −2,076 / −845, 19.3 s | −36 / −66 | −55 / −117 | — | −16 / −124 | — | −105 / −89 |
+| three | −866 / −282, 11.9 s | −25 / +118 | −19 / +167 | −3 / −9 | −72 / +67 | −1 / +54 | −110 / +114 |
+
+The expression kinds take 0.1–3.8 s together. They are searched for gzip only, and their brotli changes go both ways.
+
+**Tried and dropped:**
+
+- **Quotes** (`'x'` ↔ `"x"`): a few bytes at most, often worse in brotli. Kept as a kind, off by default.
+- **One fixed rule everywhere** (always constant first, always `a<b` rather than `b>a`): larger than leaving the input
+  as it was in our tries. Choosing per site is what helps.
+- **Pricing a move by re-compressing the whole region it crosses**: found more on vue (−807 instead of −531) but took
+  about 90 s instead of 7 s; the default prices only the text near the two ends and the matches the move disturbs.
+- **Object properties and class members** are not reordered: the order is observable (`Object.keys`, `for in`, class
+  field initialization).
+
+End to end (`--shape` + renaming vs renaming alone), runtime checks and source maps: README.

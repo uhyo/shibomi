@@ -14,7 +14,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { rename } from './index.mjs'
 
-const CACHE_VERSION = 1
+const CACHE_VERSION = 2
 const sourceTypeOf = (format) => (format === 'es' || format === 'esm' || format === 'module' ? 'module' : 'script')
 
 const matches = (pattern, name) => pattern === undefined ? true
@@ -32,6 +32,9 @@ const matches = (pattern, name) => pattern === undefined ? true
  * @param {number} [options.seconds] also stop each start after this long (makes builds depend on machine speed)
  * @param {number} [options.candidates]
  * @param {string} [options.native] path of the shibomi-native executable (gzip only); much faster
+ * @param {boolean|string[]} [options.shape] before renaming, reorder function declarations and respell some
+ *   expressions to compress smaller (true: the default kinds; or a list of kinds). Needs `native`.
+ * @param {number} [options.shapePasses]
  * @param {string|RegExp|Function|Array} [options.include] chunk file names to rename (default: all .js/.mjs/.cjs)
  * @param {string|RegExp|Function|Array} [options.exclude]
  * @param {number} [options.minSize] skip chunks smaller than this many bytes (default 0)
@@ -47,6 +50,7 @@ export default function shibomi(options = {}) {
   const renameOptions = {
     target: options.target ?? 'gzip', level: options.level, starts: options.starts, maxPasses: options.passes,
     seconds: options.seconds, candidates: options.candidates, native: options.native,
+    shape: options.shape || undefined, shapePasses: options.shapePasses,
   }
   for (const k of Object.keys(renameOptions)) if (renameOptions[k] === undefined) delete renameOptions[k]
   const optionKey = JSON.stringify({ v: CACHE_VERSION, ...renameOptions, native: !!renameOptions.native })
@@ -63,17 +67,18 @@ export default function shibomi(options = {}) {
       const t0 = Date.now()
       const key = createHash('sha256').update(optionKey).update('\0').update(sourceType).update('\0').update(code).digest('hex')
       const file = cacheDir && join(cacheDir, key + '.json')
-      let names
-      if (file) { try { names = JSON.parse(await readFile(file, 'utf8')) } catch {} }
+      let cached
+      if (file) { try { cached = JSON.parse(await readFile(file, 'utf8')) } catch {} }
+      const names = cached?.names, shapeChoices = cached?.shape
       let result
       try {
-        result = await rename(code, { ...renameOptions, sourceType, names, sourceMap: wantMap, inputSourceMap, file: fileName.split('/').pop(), source: fileName.split('/').pop() })
+        result = await rename(code, { ...renameOptions, sourceType, names, shapeChoices, sourceMap: wantMap, inputSourceMap, file: fileName.split('/').pop(), source: fileName.split('/').pop() })
       } catch (e) {
         ctx.warn(`shibomi: left ${fileName} unchanged: ${e.message}`)
         return null
       }
-      const hit = names && result.report.starts.length === 0
-      if (file && !hit) { try { await mkdir(cacheDir, { recursive: true }); await writeFile(file, JSON.stringify(result.names)) } catch {} }
+      const hit = names && result.report.starts.length === 0 && (!renameOptions.shape || result.report.shape?.given)
+      if (file && !hit) { try { await mkdir(cacheDir, { recursive: true }); await writeFile(file, JSON.stringify({ names: result.names, shape: result.shape })) } catch {} }
       stats.chunks++; if (hit) stats.cached++
       stats.input += result.report.input; stats.output += result.report.output; stats.ms += Date.now() - t0
       return result
