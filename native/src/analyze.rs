@@ -208,9 +208,12 @@ pub fn analyze(code: String, source_type: &str) -> Result<Analysis, String> {
         decl.entry(s).or_default().push(i as u32);
         let dnode = scoping.symbol_declaration(sym);
         let p = nodes.parent_kind(dnode);
-        let exported = matches!(p, AstKind::ExportNamedDeclaration(_))
+        // `export function f`, `export class C`, `export const x` / `export let {a}`. oxc puts an ExportDeclaration
+        // node between the export and the declaration.
+        let is_export = |k: AstKind| matches!(k, AstKind::ExportNamedDeclaration(_) | AstKind::ExportDeclaration(_));
+        let exported = is_export(p)
             || (matches!(nodes.kind(dnode), AstKind::VariableDeclarator(_))
-                && matches!(nodes.parent_kind(nodes.parent_id(dnode)), AstKind::ExportNamedDeclaration(_)));
+                && is_export(nodes.parent_kind(nodes.parent_id(dnode))));
         if tainted.contains(&s) {
             b.fixed = Some("eval-or-with");
         } else if !module && s == root {

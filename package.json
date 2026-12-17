@@ -5,7 +5,8 @@
   "description": "Prototype: rename local variables of an already-minified JS bundle so that it compresses better (gzip or brotli).",
   "type": "module",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": "./src/index.mjs",
+    "./plugin": "./src/plugin.mjs"
   },
   "bin": {
     "shibomi": "./bin/shibomi.mjs"
@@ -23,10 +24,19 @@
   "dependencies": {
     "@babel/parser": "^7.26.0",
     "@babel/traverse": "^7.26.0",
+    "@jridgewell/sourcemap-codec": "^1.6.0",
     "eslint-scope": "^8.2.0",
     "espree": "^10.3.0"
   },
   "optionalDependencies": {
     "terser": "^5.37.0"
+  },
+  "devDependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "@rollup/plugin-terser": "^1.1.0",
+    "esbuild": "^0.28.2",
+    "rolldown": "^1.5.1",
+    "rollup": "^4.71.1",
+    "vite": "^8.4.4"
   }
 }

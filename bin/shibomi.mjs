@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { parseArgs } from 'node:util'
+import { basename, dirname, resolve } from 'node:path'
 import { rename } from '../src/index.mjs'
 
 const help = `Usage: shibomi <input.js> [-o output.js] [options]
@@ -18,6 +19,11 @@ Options:
   --seconds <n>           Also stop each start after this many seconds (makes the output depend on machine speed)
   --candidates <n>        Names tried per variable per pass (default: 10)
   --source-type <t>       auto, module or script (default: auto; in a script, top-level names are kept)
+  --source-map            Write <output>.map and point the output's sourceMappingURL comment at it (needs -o).
+                          The input's map is read from its sourceMappingURL comment (a file or a data: URL) or
+                          <input>.map; without one, the map points into the input file itself.
+  --input-source-map <f>  Read the input's map from this file instead
+  --native <path>         Search with the Rust build of shibomi (native/target/release/shibomi-native); gzip only
   --no-verify             Skip the independent check (not recommended)
   --report                Print a JSON report to stderr
   -v, --verbose           Print progress to stderr
@@ -29,21 +35,49 @@ const { values, positionals } = parseArgs({
     output: { type: 'string', short: 'o' }, target: { type: 'string', default: 'gzip' }, level: { type: 'string' },
     start: { type: 'string', default: 'input,frequency' }, passes: { type: 'string', default: '12' }, seconds: { type: 'string' },
     candidates: { type: 'string', default: '10' }, 'source-type': { type: 'string', default: 'auto' },
-    'no-verify': { type: 'boolean', default: false }, report: { type: 'boolean', default: false },
+    'no-verify': { type: 'boolean', default: false }, 'source-map': { type: 'boolean', default: false },
+    'input-source-map': { type: 'string' }, native: { type: 'string' }, report: { type: 'boolean', default: false },
     verbose: { type: 'boolean', short: 'v', default: false }, help: { type: 'boolean', short: 'h', default: false },
   },
 })
 if (values.help || positionals.length !== 1) { console.error(help); process.exit(values.help ? 0 : 2) }
 if (!['gzip', 'brotli'].includes(values.target)) { console.error('--target must be gzip or brotli'); process.exit(2) }
 
-const input = readFileSync(positionals[0], 'utf8')
-const { code, report } = await rename(input, {
+if (values['source-map'] && !values.output) { console.error('--source-map needs -o'); process.exit(2) }
+
+const inputFile = positionals[0]
+const input = readFileSync(inputFile, 'utf8')
+// The last sourceMappingURL comment of the file, if it is the last thing in it.
+const urlComment = /\/\/[#@] sourceMappingURL=([^\s'"]+)\s*$/.exec(input)
+let inputMap
+if (values['input-source-map']) inputMap = readFileSync(values['input-source-map'], 'utf8')
+else if (values['source-map']) {
+  const url = urlComment?.[1]
+  if (url?.startsWith('data:')) {
+    const comma = url.indexOf(',')
+    inputMap = /;base64$/.test(url.slice(0, comma)) ? Buffer.from(url.slice(comma + 1), 'base64').toString('utf8') : decodeURIComponent(url.slice(comma + 1))
+  } else if (url && existsSync(resolve(dirname(inputFile), url))) inputMap = readFileSync(resolve(dirname(inputFile), url), 'utf8')
+  else if (existsSync(inputFile + '.map')) inputMap = readFileSync(inputFile + '.map', 'utf8')
+}
+if (urlComment && !values['source-map']) console.error('note: the input has a sourceMappingURL comment, which the output keeps; pass --source-map to write a map for the output')
+
+const result = await rename(input, {
   target: values.target, level: values.level === undefined ? undefined : +values.level,
   starts: values.start.split(',').map((s) => s.trim()).filter(Boolean), maxPasses: +values.passes,
   seconds: values.seconds === undefined ? Infinity : +values.seconds, candidates: +values.candidates,
-  sourceType: values['source-type'], verify: !values['no-verify'],
+  sourceType: values['source-type'], verify: !values['no-verify'], native: values.native,
+  sourceMap: values['source-map'], inputSourceMap: inputMap,
+  file: values.output && basename(values.output), source: basename(inputFile),
   onProgress: values.verbose ? (p) => console.error(`[${p.start}] pass ${p.pass}: ${p.size} B (best ${p.best}), ${p.changed} renamed, ${(p.ms / 1000).toFixed(1)}s`) : undefined,
 })
+const { report } = result
+let { code } = result
+if (values['source-map']) {
+  const mapName = basename(values.output) + '.map'
+  // The comment is after the last token, so changing it moves no mapped position.
+  code = urlComment ? code.slice(0, code.length - urlComment[0].length) + `//# sourceMappingURL=${mapName}\n` : code + (code.endsWith('\n') ? '' : '\n') + `//# sourceMappingURL=${mapName}\n`
+  writeFileSync(values.output + '.map', JSON.stringify(result.map))
+}
 if (values.output) writeFileSync(values.output, code); else process.stdout.write(code)
 if (values.report) console.error(JSON.stringify(report, null, 2))
 else console.error(`${values.target}: ${report.input} -> ${report.output} B (${report.output - report.input}), best start: ${report.bestStart}`)

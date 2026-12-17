@@ -31,6 +31,9 @@ node bin/shibomi.mjs dist/bundle.min.js -o dist/bundle.shibomi.js
 | `--seconds <n>` | none | Also stop each start after this long. Makes the output depend on machine speed. |
 | `--candidates <n>` | `10` | Names tried per variable per pass. |
 | `--source-type <t>` | `auto` | `module` or `script`. `auto` treats a file with no `import`/`export` as a script and keeps its top-level names. Pass `module` for ES module bundles that have no exports. |
+| `--source-map` | | Write `<output>.map` and point the output's `sourceMappingURL` at it. Needs `-o`. The input's own map is read from its `sourceMappingURL` comment (a file or a `data:` URL) or from `<input>.map`, and the new map points through it to the original sources. |
+| `--input-source-map <file>` | | Use this file as the input's map. |
+| `--native <path>` | | Search with the Rust binary (`native/target/release/shibomi-native`, see `native/README.md`) instead of in JS. About 5–10 times faster and usually smaller; gzip target only. Its names are still checked by the JS verifier. |
 | `--report` | | JSON report on stderr. |
 | `-v` | | Progress on stderr. |
 
@@ -39,7 +42,44 @@ As a library:
 ```js
 import { rename } from 'shibomi'
 const { code, report } = await rename(source, { target: 'gzip', starts: ['input', 'frequency'] })
+// With a source map: map is an object (version 3) that points through inputSourceMap to the original sources.
+const { code, map } = await rename(source, { sourceMap: true, inputSourceMap, file: 'bundle.js' })
 ```
+
+## Build tool plugin (Vite, Rolldown, Rollup)
+
+`shibomi/plugin` renames every JS chunk after the bundler has minified it, and rewrites its source map.
+
+```js
+// vite.config.js (Vite 7 or 8)
+import shibomi from 'shibomi/plugin'
+export default { plugins: [shibomi({ native: 'path/to/shibomi-native' })] }
+
+// rolldown.config.js / rollup.config.js: the same, in `plugins`
+// (Rollup: put it after a minifier such as @rollup/plugin-terser, in `output.plugins` or `plugins`)
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `native` | none | Path to the Rust binary. Without it the search runs in JS, which is much slower. |
+| `target`, `level`, `starts`, `passes`, `seconds`, `candidates` | as the CLI | |
+| `include`, `exclude` | all `.js`, `.mjs`, `.cjs` | String (substring of the file name), RegExp, function or array of these. |
+| `minSize` | `0` | Skip chunks smaller than this many bytes. |
+| `cache` | `node_modules/.cache/shibomi` | Directory that remembers the names chosen for a chunk (keyed by its content and the options), so rebuilding an unchanged chunk takes no search. `false` turns it off. |
+| `server` | `false` | Vite only: also rename the chunks of server environments (SSR, RSC). Off by default because server code is not sent over the network. |
+| `log` | `true` | Print one summary line per build. |
+
+Notes:
+
+- It runs in `generateBundle` (last), so it sees the final minified code in all three bundlers (Rolldown and Vite 8
+  minify after `renderChunk`). Chunks are renamed one at a time; with `native` each chunk uses all cores.
+- **Source maps** (`build.sourcemap` / `output.sourcemap`: `true`, `'hidden'` or `'inline'`) are composed exactly:
+  every mapping is moved along its line by the length changes before it, and renamed identifiers keep the original
+  name from the bundler's map. Nothing is approximated, so the map is as accurate as the bundler's own.
+- **File name hashes** are computed by the bundler before renaming, so a hash no longer matches the exact bytes.
+  It still changes whenever the chunk's source changes, which is what caching needs, and the names other chunks import
+  are not touched, so the links between chunks stay right.
+- A chunk whose renaming fails is left as the bundler wrote it, with a warning.
 
 ## What it guarantees
 
@@ -91,6 +131,23 @@ gzip bytes, 150 s per start, best of three starts. Details, runtime checks and b
 shibomi only renames, so it composes with other minifiers: on zod, where terser's reprinting (not its names) is
 worth 1.2 KB, running shibomi on terser's output gives 91,499. Reproduce with `node bench/run.mjs <bundle.js>...`.
 
+### In real builds (2026-12-17)
+
+`native`, 12 passes, 4 cores, gzip bytes of all JS chunks. Behaviour checked by running the built app in jsdom (React app)
+and against the dev server's responses (RSC); every mapping of every token checked against the bundler's own map.
+
+| Project | Bundler | Before | After | shibomi time |
+| --- | --- | ---: | ---: | ---: |
+| React 19 app (220 KB minified) | Vite 7 | 69,769 | 66,540 (−4.6%) | 16.5 s |
+| same | Vite 8 | 67,891 | 66,033 (−2.7%) | 16.3 s |
+| same | Rollup + terser | 68,882 | 66,802 (−3.0%) | 16.3 s |
+| same | Rolldown | 68,028 | 66,273 (−2.6%) | 16.2 s |
+| riakuto `examples/vite-rsc`, client | Vite 8 | 24,591 | 23,918 (−2.7%) | 4.4 s |
+
+Brotli (not searched for) also got smaller: −2.9% with Vite 7, about −1% with the others. Without `native`, the RSC
+client took 34 s and saved 628 B. With the cache, a rebuild of the RSC example where no chunk changed took 2.8 s in
+total, every chunk taken from the cache.
+
 ## Known limits
 
 - **Search is slow on big files** and still improving when stopped: three (660 KB minified) has not converged after
@@ -100,5 +157,5 @@ worth 1.2 KB, running shibomi on terser's output gives 91,499. Reproduce with `n
   Use `--target brotli` if you serve brotli. The per-name estimate is still DEFLATE-based and only whole-file results
   are measured with brotli, so it gains a little less, and on lodash-es it finds nothing (the input is returned).
 - The per-try estimate is noisy, so whole-file size moves up and down between passes; the best pass is kept.
-- No source maps yet.
+- Index source maps (with `sections`) are not supported.
 - Plain JavaScript only (no JSX or TypeScript), parsed as the latest ECMAScript.
