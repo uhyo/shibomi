@@ -1,5 +1,7 @@
 # shibomi
 
+**Documentation: <https://uhyo.github.io/shibomi/>** (usage, and how it works).
+
 **Status: experimental.** Not yet published to npm. The output is checked before it is written (see
 [What it guarantees](#what-it-guarantees)), but the options and the library API may still change.
 
@@ -272,6 +274,15 @@ node scripts/platform-package.mjs x86_64-unknown-linux-musl <binary> <dir> && np
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of these on Linux x64 for every pull request.
+
+The documentation site is built from `docs/*.md` by `site/` and published to GitHub Pages by
+`.github/workflows/pages.yml` (Settings → Pages → Source: GitHub Actions):
+
+```sh
+cd site && npm ci
+SITE_BASE=/shibomi/ npm run build && SITE_BASE=/shibomi/ npm test   # writes site/out/ and checks its links
+SITE_BASE=/shibomi/ npm run preview                                  # serves it at http://localhost:4173/shibomi/
+```
 
 ### Releasing
 

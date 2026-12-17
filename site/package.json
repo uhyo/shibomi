@@ -1,0 +1,16 @@
+{
+  "name": "shibomi-site",
+  "private": true,
+  "type": "module",
+  "description": "The documentation site of shibomi, built from ../docs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/check.mjs",
+    "preview": "node scripts/serve.mjs"
+  },
+  "devDependencies": {
+    "github-slugger": "^2.0.0",
+    "marked": "^18.4.1",
+    "shiki": "^4.6.1"
+  }
+}

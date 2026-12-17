@@ -1,0 +1,55 @@
+name: Pages
+
+# Builds the documentation site (docs/*.md, by site/scripts/build.mjs) and publishes it to GitHub Pages, at
+# https://uhyo.github.io/shibomi/. Pull requests only build and check it.
+# Needs Settings > Pages > Source set to "GitHub Actions".
+on:
+  push:
+    branches: [master]
+    paths: [docs/**, site/**, bench/results.md, native/README.md, .github/workflows/pages.yml]
+  pull_request:
+    paths: [docs/**, site/**, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SITE_BASE: /shibomi/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+        working-directory: site
+      # Builds site/out/ and checks that every link in it leads somewhere.
+      - run: npm run build && npm test
+        working-directory: site
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/out
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
