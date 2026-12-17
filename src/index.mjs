@@ -1,5 +1,5 @@
 import { analyze, emit, edits, isModuleSource } from './analyze.mjs'
-import { search, frequencyNames, compressedSize } from './search.mjs'
+import { search, frequencyNames, compressedSize, targetSizes, total, smaller, TARGETS } from './search.mjs'
 import { sameProgram, sameShape } from './verify.mjs'
 import { renameSourceMap, identityMap, shapeSourceMap } from './sourcemap.mjs'
 import { nativeNames, nativeShape } from './native.mjs'
@@ -8,10 +8,15 @@ import { parse } from '@babel/parser'
 import { Worker } from 'node:worker_threads'
 import { availableParallelism } from 'node:os'
 
-export { analyze, emit, edits, search, frequencyNames, compressedSize, sameProgram, sameShape, renameSourceMap, identityMap, shapeSourceMap, findSites, findLists, applyShape, SHAPE_KINDS }
+export { analyze, emit, edits, search, frequencyNames, compressedSize, targetSizes, TARGETS, sameProgram, sameShape, renameSourceMap, identityMap, shapeSourceMap, findSites, findLists, applyShape, SHAPE_KINDS }
 
 /** Shape kinds used when `shape: true`. `quote` is left out: in tests it never made a file smaller. */
 export const DEFAULT_SHAPE = ['order', 'eq', 'const', 'chain', 'branch']
+
+const checkTarget = (t = 'gzip') => {
+  if (!TARGETS.includes(t)) throw new Error(`target must be one of ${TARGETS.join(', ')}`)
+  return t
+}
 
 const resolveSourceType = (code, sourceType) => sourceType && sourceType !== 'auto' ? sourceType
   : isModuleSource(parse(code, { sourceType: 'unambiguous', errorRecovery: false })) ? 'module' : 'script'
@@ -19,25 +24,28 @@ const resolveSourceType = (code, sourceType) => sourceType && sourceType !== 'au
 /**
  * Write `code` in another shape that means the same and compresses smaller: put function declarations in another
  * order and pick among same-length spellings of some expressions (see src/shape.mjs). Needs the native build.
- * options: native (path of shibomi-native, required), kinds (default DEFAULT_SHAPE), sourceType, maxPasses
- * (default 6), verify (default true), given ({ choices, orders } from an earlier run: skip the search),
- * sourceMap / inputSourceMap / file / source as in rename.
- * Returns { code, map, choices, orders, segments, report }. If the result fails the check or is not smaller, the
- * input comes back unchanged (report.kept says why).
+ * options: native (path of shibomi-native, required), target ('gzip', 'brotli' or 'both', as in rename), kinds
+ * (default DEFAULT_SHAPE), sourceType, maxPasses (default 6), verify (default true), given ({ choices, orders } from
+ * an earlier run: skip the search), sourceMap / inputSourceMap / file / source as in rename.
+ * Returns { code, map, choices, orders, segments, report }. If the result fails the check, or is not smaller for the
+ * target (with 'both': smaller in total and larger for neither), the input comes back unchanged (report.kept says
+ * why).
  */
 export async function shape(code, options = {}) {
   const kinds = options.kinds ?? DEFAULT_SHAPE
   for (const k of kinds) if (!SHAPE_KINDS.includes(k)) throw new Error(`unknown shape kind "${k}"`)
   const sourceType = resolveSourceType(code, options.sourceType)
-  const level = options.level ?? 6
+  const target = checkTarget(options.target)
+  const level = options.level
   const verify = options.verify ?? true
   const t0 = Date.now()
   const sites = findSites(code, { sourceType, kinds })
   const lists = kinds.includes('order') ? findLists(code, { sourceType }) : []
-  const report = { kinds, sites: sites.length, lists: lists.length, input: compressedSize(code, { level }) }
+  const inputSizes = targetSizes(code, { target, level })
+  const report = { kinds, target, sites: sites.length, lists: lists.length, input: total(inputSizes), inputSizes }
   const wantMap = options.sourceMap || options.inputSourceMap != null
   const unchanged = (why) => {
-    report.output = report.input; report.kept = why; report.ms = Date.now() - t0
+    report.output = report.input; report.outputSizes = inputSizes; report.kept = why; report.ms = Date.now() - t0
     const map = !wantMap ? undefined : options.inputSourceMap != null ? (typeof options.inputSourceMap === 'string' ? JSON.parse(options.inputSourceMap) : options.inputSourceMap)
       : identityMap(code, { sourceType, source: options.source })
     return { code, map, choices: sites.map(() => 0), orders: lists.map((l) => l.items.map((_, k) => k)), segments: [[0, 0, code.length]], report }
@@ -50,7 +58,7 @@ export async function shape(code, options = {}) {
     report.given = true
   } else {
     if (!options.native) throw new Error('shape needs the native build (option native)')
-    const r = await nativeShape(options.native, code, sites, lists, { maxPasses: options.maxPasses ?? 6, threads: options.threads })
+    const r = await nativeShape(options.native, code, sites, lists, { target, maxPasses: options.maxPasses ?? 6, threads: options.threads })
     choices = r.choices; orders = r.orders
     report.search = { ms: r.ms, passes: r.report.passes, moves: r.report.moves, changed: r.report.changed }
   }
@@ -65,9 +73,9 @@ export async function shape(code, options = {}) {
   const { code: out, segments } = applyShape(code, sites, lists, choices, orders)
   if (out === code) return unchanged('no change found')
   if (verify) { let ok; try { ok = sameShape(code, out, sourceType) } catch { ok = false } if (!ok) return unchanged('failed the check') }
-  const size = compressedSize(out, { level })
-  if (size >= report.input) return unchanged('not smaller')
-  report.output = size; report.ms = Date.now() - t0
+  const sizes = targetSizes(out, { target, level })
+  if (!smaller(sizes, inputSizes)) return unchanged('not smaller')
+  report.output = total(sizes); report.outputSizes = sizes; report.ms = Date.now() - t0
   report.moved = orders.reduce((a, o) => a + o.filter((k, i) => k !== i).length, 0)
   report.changed = choices.filter((k) => k > 0).length
   const map = wantMap ? shapeSourceMap(code, out, segments, { inputMap: options.inputSourceMap, sourceType, file: options.file, source: options.source }) : undefined
@@ -83,9 +91,10 @@ async function terserCode(code, sourceType) {
 
 /**
  * Rename local variables of `code` so that it compresses smaller.
- * options: target 'gzip'|'brotli', level, starts ['input','frequency','terser'], maxPasses, seconds (per start),
+ * options: target 'gzip'|'brotli'|'both' (both: smaller in total, larger for neither; measured at gzip 6 and
+ * Brotli 11), level (gzip or brotli target), starts ['input','frequency','terser'], maxPasses, seconds (per start),
  * candidates, sourceType 'auto'|'module'|'script', verify (default true), parallel (default true), onProgress,
- * native (path of the shibomi-native executable: search in Rust; gzip only, no `seconds` or `terser` start),
+ * native (path of the shibomi-native executable: search in Rust; no `seconds` or `terser` start),
  * sourceMap (true: also return `map`), inputSourceMap (the map of `code`, object or JSON string; implies sourceMap),
  * file (the `file` field of the returned map), source (the `sources` entry of the returned map when there is no
  * input map), names (skip the search and use these names, one per binding of `analyze(code)`, after checking them),
@@ -103,16 +112,19 @@ export async function rename(code, options = {}) {
     const r = await rename(s.code, { ...rest, sourceType: options.sourceType === 'auto' || !options.sourceType ? resolveSourceType(code) : options.sourceType, inputSourceMap: wantMap ? s.map : undefined, source: options.source })
     r.report.shape = s.report
     r.report.input = s.report.input
+    r.report.inputSizes = s.report.inputSizes
     r.shape = { choices: s.choices, orders: s.orders }
     return r
   }
-  const { target = 'gzip', level = target === 'brotli' ? 11 : 6, starts = ['input', 'frequency'], verify = true, onProgress } = options
+  const target = checkTarget(options.target)
+  const { level = target === 'brotli' ? 11 : target === 'gzip' ? 6 : undefined, starts = ['input', 'frequency'], verify = true, onProgress } = options
   const A = analyze(code, { sourceType: options.sourceType ?? 'auto' })
   const sourceType = A.sourceType
-  const report = { sourceType, bindings: A.bindings.length, fixed: A.fixedReasons, target, level, input: compressedSize(code, { target, level }), starts: [] }
+  const inputSizes = targetSizes(code, { target, level })
+  const report = { sourceType, bindings: A.bindings.length, fixed: A.fixedReasons, target, level, input: total(inputSizes), inputSizes, starts: [] }
   const wantMap = options.sourceMap || options.inputSourceMap != null
-  const finish = (names, size, start) => {
-    report.output = size; report.bestStart = start
+  const finish = (names, sizes, start) => {
+    report.output = total(sizes); report.outputSizes = sizes; report.bestStart = start
     const out = names ? emit(A, names) : code
     const map = !wantMap ? undefined : names ? renameSourceMap(A, names, { inputMap: options.inputSourceMap, file: options.file, source: options.source })
       : options.inputSourceMap != null ? (typeof options.inputSourceMap === 'string' ? JSON.parse(options.inputSourceMap) : options.inputSourceMap)
@@ -126,9 +138,9 @@ export async function rename(code, options = {}) {
     if (A.bindings.some((b, i) => [...A.conf[i]].some((j) => names[j] === names[i]))) return { reason: 'names conflict' }
     const out = emit(A, names)
     if (verify) { let ok; try { ok = sameProgram(code, out, sourceType) } catch { ok = false } if (!ok) return { reason: 'names failed the check' } }
-    const size = compressedSize(out, { target, level })
-    if (size >= report.input) return { result: finish(null, report.input, 'none') }
-    return { result: finish(names, size, start) }
+    const sizes = targetSizes(out, { target, level })
+    if (!smaller(sizes, inputSizes)) return { result: finish(null, inputSizes, 'none') }
+    return { result: finish(names, sizes, start) }
   }
   if (options.names) {
     const r = tryNames(options.names, 'given')
@@ -136,8 +148,7 @@ export async function rename(code, options = {}) {
     report.starts.push({ start: 'given', skipped: r.reason })
   }
   if (options.native) {
-    if (target !== 'gzip') throw new Error('the native search optimizes for gzip only')
-    const n = await nativeNames(options.native, code, { sourceType, starts, maxPasses: options.maxPasses, candidates: options.candidates, threads: options.threads })
+    const n = await nativeNames(options.native, code, { target, sourceType, starts, maxPasses: options.maxPasses, candidates: options.candidates, threads: options.threads })
     const r = tryNames(n.names, 'native')
     report.starts.push({ start: 'native', ms: n.ms, skipped: r.reason })
     if (r.result) return r.result
@@ -175,13 +186,14 @@ export async function rename(code, options = {}) {
     let next = 0
     await Promise.all(Array.from({ length: threads }, async () => { while (next < jobs.length) { const k = next++; results[k] = await runThread(jobs[k]) } }))
   }
-  let best = { names: null, size: report.input, start: 'none' }
+  let best = { names: null, sizes: inputSizes, start: 'none' }
   jobs.forEach((j, k) => {
     const r = results[k], out = emit(A, r.names)
     let ok = true
     if (verify) { try { ok = sameProgram(code, out, sourceType) } catch { ok = false } }
     report.starts.push({ start: j.start, size: r.size, passes: r.passes, tries: r.tries, ms: r.ms, verified: verify ? ok : null })
-    if (ok && r.size < best.size) best = { names: r.names, size: r.size, start: j.start }
+    const sizes = r.sizes ?? targetSizes(out, { target, level })
+    if (ok && total(sizes) < total(best.sizes) && Object.keys(inputSizes).every((x) => sizes[x] <= inputSizes[x])) best = { names: r.names, sizes, start: j.start }
   })
-  return finish(best.names, best.size, best.start)
+  return finish(best.names, best.sizes, best.start)
 }

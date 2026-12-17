@@ -66,3 +66,62 @@ The expression kinds take 0.1–3.8 s together. They are searched for gzip only,
   field initialization).
 
 End to end (`--shape` + renaming vs renaming alone), runtime checks and source maps: README.
+
+## Brotli and both targets (`--target`, 2026-12-17)
+
+`native`, 12 passes, starts `input,frequency`, 4 cores. Sizes are gzip / brotli bytes from Node's zlib (gzip level 6,
+brotli quality 11); the native binary's own gzip numbers (standard zlib, raw DEFLATE) differ from Node's by up to about
+200 B on the larger files, which is why a few targets look slightly off here.
+
+| Bundle | esbuild | `gzip` (before) | `brotli` | `both` |
+| --- | ---: | ---: | ---: | ---: |
+| riakuto Counter | 11,069 / 10,111 | 10,780 / 9,889 (−2.2%) | 10,815 / 9,867 (−2.4%) | 10,796 / 9,869 (−2.4%) |
+| riakuto Counter SSR | 9,215 / 8,352 | 8,942 / 8,125 (−2.7%) | 8,979 / 8,140 (−2.5%) | 8,951 / 8,118 (−2.8%) |
+| riakuto everything | 21,878 / 19,897 | 20,680 / 18,989 (−4.6%) | 20,882 / 19,020 (−4.4%) | 20,774 / 18,995 (−4.5%) |
+| preact | 6,417 / 5,845 | 6,189 / 5,712 (−2.3%) | 6,237 / 5,696 (−2.5%) | 6,217 / 5,707 (−2.4%) |
+| lodash-es | 30,419 / 26,464 | 29,232 / 26,133 (−1.3%) | 29,995 / 25,934 (−2.0%) | 29,644 / 26,100 (−1.4%) |
+| vue | 48,230 / 43,248 | 45,047 / 41,192 (−4.8%) | 45,636 / 40,925 (−5.4%) | 45,159 / 40,973 (−5.3%) |
+| react + react-dom | 69,046 / 59,255 | 65,963 / 57,720 (−2.6%) | 66,918 / 57,262 (−3.4%) | 66,472 / 57,469 (−3.0%) |
+| zod | 94,971 / 77,870 | 92,284 / 76,448 (−1.8%) | 92,981 / 76,035 (−2.4%) | 92,656 / 76,269 (−2.1%) |
+| d3 | 95,747 / 80,930 | 90,198 / 78,224 (−3.3%) | 91,431 / 76,835 (−5.1%) | 90,298 / 77,069 (−4.8%) |
+| three | 191,712 / 155,549 | 182,598 / 150,862 (−3.0%) | 184,900 / 149,219 (−4.1%) | 183,308 / 149,576 (−3.8%) |
+
+Run time (whole CLI run, including the JS verifier):
+
+| Bundle | `gzip` | `brotli` | `both` | `gzip` + `--shape` | `brotli` + `--shape` | `both` + `--shape` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| riakuto Counter | 3 s | 4 s | 6 s | 4 s | 6 s | 9 s |
+| riakuto Counter SSR | 2 s | 2 s | 3 s | 2 s | 3 s | 3 s |
+| riakuto everything | 10 s | 10 s | 17 s | 10 s | 14 s | 22 s |
+| preact | 2 s | 2 s | 4 s | 3 s | 3 s | 6 s |
+| lodash-es | 24 s | 25 s | 44 s | 39 s | 51 s | 80 s |
+| vue | 25 s | 34 s | 53 s | 35 s | 58 s | 91 s |
+| react + react-dom | 42 s | 52 s | 126 s | 59 s | 113 s | 173 s |
+| zod | 33 s | 72 s | 106 s | 48 s | 114 s | 167 s |
+| d3 | 54 s | 104 s | 152 s | 109 s | 173 s | 252 s |
+| three | 73 s | 177 s | 234 s | 126 s | 227 s | 284 s |
+
+What `--shape` changed after renaming, against the same target without it (gzip / brotli bytes). The shape step keeps
+a change only if the chosen target is not larger before renaming; renaming afterwards can still undo that, which
+happened in four of the 30 cells for the chosen target (gzip on riakuto everything, brotli on riakuto Counter and three,
+brotli under `both` on riakuto Counter):
+
+| Bundle | `gzip` | `brotli` | `both` |
+| --- | ---: | ---: | ---: |
+| riakuto Counter | −8 / +1 | +5 / +7 | −3 / +7 |
+| riakuto Counter SSR | −21 / +8 | −32 / −28 | −14 / −1 |
+| riakuto everything | +51 / +80 | ±0 / ±0 | ±0 / ±0 |
+| preact | −47 / −50 | −34 / −28 | −82 / −53 |
+| lodash-es | −531 / −245 | −257 / −135 | −438 / −242 |
+| vue | −174 / +31 | −99 / −14 | −55 / −78 |
+| react + react-dom | −545 / −121 | −206 / −117 | −449 / −184 |
+| zod | −844 / −391 | −284 / −127 | −844 / −551 |
+| d3 | −1371 / −440 | −341 / −147 | −1244 / −362 |
+| three | −271 / +399 | +105 / +334 | −160 / −124 |
+
+
+Runtime checks (`node`, no DOM): riakuto SSR render, riakuto everything (elements, Children), preact (h, cloneElement),
+lodash-es (17 functions), vue (reactivity, computed, compile, h), zod (parse success and failure messages), d3 (scales,
+formats, csv, hierarchy, shapes) and three (vectors, matrices, geometry, color) gave the same results as the esbuild
+output for every target, with and without `--shape`.
+

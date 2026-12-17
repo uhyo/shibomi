@@ -9,12 +9,12 @@ import { join } from 'node:path'
  * @param bin path of the shibomi-native executable
  * @returns {Promise<{ names: string[], ms: number }>}
  */
-export async function nativeNames(bin, code, { sourceType, starts = ['input', 'frequency'], maxPasses = 12, candidates = 10, threads } = {}) {
+export async function nativeNames(bin, code, { target = 'gzip', sourceType, starts = ['input', 'frequency'], maxPasses = 12, candidates = 10, threads } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'shibomi-'))
   try {
     const input = join(dir, 'in.js'), namesFile = join(dir, 'names.json')
     await writeFile(input, code)
-    const args = [input, '--names', namesFile, '--source-type', sourceType, '--starts', starts.join(','), '--passes', String(maxPasses), '--candidates', String(candidates)]
+    const args = [input, '--names', namesFile, '--source-type', sourceType, '--starts', starts.join(','), '--passes', String(maxPasses), '--candidates', String(candidates), '--target', target]
     if (threads) args.push('--threads', String(threads))
     const t0 = Date.now()
     await new Promise((resolve, reject) => {
@@ -46,7 +46,7 @@ export function byteOffsets(code) {
  * Pick a choice for every shape site and an order for every list (see src/shape.mjs) with the Rust cost model.
  * @returns {Promise<{ choices: number[], orders: number[][], report: object, ms: number }>}
  */
-export async function nativeShape(bin, code, sites, lists, { maxPasses = 6, neighbors, threads } = {}) {
+export async function nativeShape(bin, code, sites, lists, { target = 'gzip', maxPasses = 6, neighbors, threads } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'shibomi-'))
   try {
     const b = byteOffsets(code)
@@ -57,7 +57,7 @@ export async function nativeShape(bin, code, sites, lists, { maxPasses = 6, neig
       sites: sites.map((s) => [bo(s.start), bo(s.end), s.alts]),
       lists: lists.map((l) => l.items.map((i) => [bo(i.start), bo(i.end), i.movable])),
     }))
-    const args = [input, '--choices', spec, '--choices-out', out, '--passes', String(maxPasses)]
+    const args = [input, '--choices', spec, '--choices-out', out, '--passes', String(maxPasses), '--target', target]
     if (threads) args.push('--threads', String(threads))
     const env = { ...process.env }
     if (neighbors) env.SHIBOMI_NEIGHBORS = String(neighbors)

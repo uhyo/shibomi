@@ -8,10 +8,25 @@
 import { gzipSync, deflateRawSync, brotliCompressSync, constants } from 'node:zlib'
 import { emit, nameList } from './analyze.mjs'
 
-export function compressedSize(text, { target = 'gzip', level = 6 } = {}) {
-  if (target === 'brotli') return brotliCompressSync(text, { params: { [constants.BROTLI_PARAM_QUALITY]: level } }).length
-  return gzipSync(text, { level }).length
+export const TARGETS = ['gzip', 'brotli', 'both']
+
+/** Compressed size for one target; for 'both', the sum of gzip (level 6) and Brotli (quality 11). */
+export function compressedSize(text, { target = 'gzip', level } = {}) {
+  if (target === 'both') return total(targetSizes(text, { target }))
+  if (target === 'brotli') return brotliCompressSync(text, { params: { [constants.BROTLI_PARAM_QUALITY]: level ?? 11 } }).length
+  return gzipSync(text, { level: level ?? 6 }).length
 }
+
+/** Sizes by compressor: { gzip }, { brotli } or, for 'both', { gzip, brotli } (then at gzip 6 and Brotli 11). */
+export function targetSizes(text, { target = 'gzip', level } = {}) {
+  if (target === 'both') return { gzip: compressedSize(text, { target: 'gzip' }), brotli: compressedSize(text, { target: 'brotli' }) }
+  return { [target]: compressedSize(text, { target, level }) }
+}
+
+export const total = (sizes) => Object.values(sizes).reduce((a, b) => a + b, 0)
+
+/** Whether `now` is an improvement on `base`: smaller in total and larger for no compressor. */
+export const smaller = (now, base) => Object.keys(base).every((k) => now[k] <= base[k]) && total(now) < total(base)
 
 /** Names that rank bindings by references and give each the first free short name. Fixed bindings keep theirs. */
 export function frequencyNames(A) {
@@ -28,7 +43,7 @@ export function frequencyNames(A) {
 }
 
 export function search(A, start, opts = {}) {
-  const { target = 'gzip', level = target === 'brotli' ? 11 : 6, candidates = 10, tail = 2048, maxPasses = 12, seconds = Infinity, onPass } = opts
+  const { target = 'gzip', level, candidates = 10, tail = 2048, maxPasses = 12, seconds = Infinity, onPass } = opts
   const { code, bindings, conf } = A
   const NL = nameList(A.freeNames, 4000)
   const names = start.slice()
@@ -50,7 +65,7 @@ export function search(A, start, opts = {}) {
   }
   const span = bindings.map((b) => { let lo = Infinity, hi = -1; for (const x of b.ids) { if (x.start < lo) lo = x.start; if (x.end > hi) hi = x.end } return [lo, hi] })
   const ratio = code.length / Math.max(1, emit(A, names).length)
-  const dlevel = opts.estimateLevel ?? (target === 'brotli' ? 9 : level), dictSize = opts.dictionarySize ?? 32768
+  const dlevel = opts.estimateLevel ?? (target === 'gzip' ? level ?? 6 : 9), dictSize = opts.dictionarySize ?? 32768
   // The dictionary is the output before the binding's first use, so it does not depend on the binding's own name:
   // build it once per binding, not once per candidate.
   let dictFor = -1, dictBuf = null
@@ -61,9 +76,10 @@ export function search(A, start, opts = {}) {
     const body = render(s0, Math.min(code.length, s1 + Math.ceil(tail * ratio)))
     return deflateRawSync(body, { dictionary: dict, level: dlevel }).length
   }
-  const whole = () => compressedSize(emit(A, names), { target, level })
-  const initial = whole()
-  let best = initial, bestNames = names.slice(), tries = 0, passes = 0
+  // with target 'both', a pass counts only if neither size is above the start's
+  const whole = () => targetSizes(emit(A, names), { target, level })
+  const initSizes = whole(), initial = total(initSizes)
+  let best = initial, bestSizes = initSizes, bestNames = names.slice(), tries = 0, passes = 0
   const order = bindings.filter((b) => !b.fixed && span[b.i][1] - span[b.i][0] < 200000).map((b) => b.i)
     .sort((a, b) => bindings[b].refs - bindings[a].refs || a - b)
   const t0 = Date.now(), outOfTime = () => Date.now() - t0 > seconds * 1000
@@ -83,10 +99,10 @@ export function search(A, start, opts = {}) {
       }
       names[i] = bn; if (bn !== cur) changed++
     }
-    const now = whole()
-    if (now < best) { best = now; bestNames = names.slice() }
+    const nowSizes = whole(), now = total(nowSizes)
+    if (now < best && Object.keys(initSizes).every((k) => nowSizes[k] <= initSizes[k])) { best = now; bestSizes = nowSizes; bestNames = names.slice() }
     onPass?.({ pass: passes, size: now, best, changed, tries, ms: Date.now() - t0 })
     if (!changed) break
   }
-  return { names: bestNames, initial, size: best, passes, tries, ms: Date.now() - t0 }
+  return { names: bestNames, initial, size: best, sizes: bestSizes, passes, tries, ms: Date.now() - t0 }
 }

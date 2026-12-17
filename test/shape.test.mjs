@@ -116,3 +116,15 @@ test('rename with shape: native search, both checks, chained source map', { skip
   const again = await rename(code, { native: NATIVE, shape: true, shapeChoices: r.shape, names: r.names })
   assert.equal(again.code, r.code)
 })
+
+test('native search for brotli and both: same behavior, and no target size grows', { skip: !existsSync(NATIVE) && 'native build missing' }, async () => {
+  const fns = Array.from({ length: 12 }, (_, i) => `function f${i}(a,b){if(a===${i % 3}||b===null)return a*2;return f${(i + 5) % 12}(b,a)+"${'xyzw'[i % 4]}"}`)
+  const code = fns.join('') + 'export{' + fns.map((_, i) => 'f' + i).join(',') + '}'
+  const ref = await import('data:text/javascript,' + encodeURIComponent(code))
+  for (const target of ['brotli', 'both']) {
+    const r = await rename(code, { native: NATIVE, target, shape: true })
+    for (const k of Object.keys(r.report.inputSizes)) assert.ok(r.report.outputSizes[k] <= r.report.inputSizes[k], `${target} ${k}`)
+    const mod = await import('data:text/javascript,' + encodeURIComponent(r.code + '//' + target))
+    for (let i = 0; i < 12; i++) assert.equal(mod['f' + i](i % 3, 4), ref['f' + i](i % 3, 4))
+  }
+})
