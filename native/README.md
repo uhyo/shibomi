@@ -5,7 +5,7 @@ as `src/search.mjs`. It writes the renamed file; checking it is left to the JS v
 
 ```sh
 cargo build --release            # needs rustc 1.98 or newer (oxc 0.163)
-target/release/shibomi-native in.js -o out.js --source-type module [--passes 12] [--starts input,frequency]
+target/release/shibomi-native in.js -o out.js --source-type module [--passes 6] [--starts input,frequency]
                                  [--candidates 10] [--threads N] [--serial] [--dump analysis.txt] [--names names.json]
 ```
 
@@ -39,7 +39,8 @@ output on the bundles tried.
   rk-all, preact, lodash, vue, react, zod, d3 and three the two tables are identical. (Until 2026-12-17 oxc's
 `ExportDeclaration` node hid `export function f` / `export const x` from the Rust analysis, so those names were not
 kept; bundles that end in an `export { … }` list were not affected.)
-- **Search.** Same order, candidates, window and dictionary. The candidates of one binding are estimated in parallel
+- **Search.** Same order, candidates, window and dictionary (the default `model` estimator adds name swaps; see
+  "Name swaps" below). The candidates of one binding are estimated in parallel
   and the first strictly smaller one wins, as in a serial run, so the output does not depend on the number of threads
   (`--serial` gives byte-identical output).
 
@@ -96,7 +97,6 @@ windows: around the renamed occurrences, around matches that copied from them, a
 equals the renamed text. A window ends where its parse lines up with the baseline again.
 
 Environment knobs: `SHIBOMI_MINW` (8), `SHIBOMI_MAXW` (4096), `SHIBOMI_READERS` (1), `SHIBOMI_PARTNERS` (8),
-`SHIBOMI_TOPK` (0; with k > 0 the model ranks candidates and real zlib checks the current name and the top k),
 `SHIBOMI_PROF` (print time spent updating the baseline after a rename).
 
 4 passes, 2 starts, 4 cores, `--source-type module`; saving relative to the zlib estimator, Node gzip, all outputs
@@ -128,6 +128,44 @@ possible −207 B; the zlib estimator gets −144 B.
 
 An earlier version mapped a window that started exactly at an occurrence to nothing and silently skipped the
 rest of the trial; that bug, not the cost model, was why the model lost saving on large files.
+
+## Name swaps (2026-12-17)
+
+Renaming one binding at a time to a free name gets stuck: the name that would compress best for a binding is often
+already used by another binding it conflicts with. With the `model` estimator each binding now also tries up to
+`SHIBOMI_SWAPS` (default 3; 0 turns it off) swaps: it takes a name of the same length held by exactly one conflicting
+binding, which takes its name in return. The names offered are the ones written most often after and before the same
+3 bytes elsewhere in the file (the binding's own neighbours, sampled at up to 48 occurrences). A swap is scored with
+one trial over the occurrences of both bindings and accepted like a rename. Names of globals the file reads (free
+references) are never swapped, because conflict sets do not cover them.
+
+The same search was also tried with these, which did not pay for their time and are left off: more passes (60 passes
+barely beat 12), offering those context names as extra renames (`SHIBOMI_CTX`, default 0), a second reference trial
+before a swap (`SHIBOMI_SWAPREF=1`), and skipping bindings whose neighbourhood did not change since the last pass.
+
+`--starts` also takes `seed:N`: the input names with about a quarter of the bindings moved to a random free name
+(deterministic for a given N). It is for measuring how much the result depends on the start, not for normal use.
+
+Default settings (12 passes, starts `input,frequency`, 4 cores), Node gzip level 6 and Brotli quality 11, all outputs
+verified with `sameProgram`:
+
+| bundle | before (gzip) | swaps (gzip) | time | before (brotli target) | swaps (brotli target) | time |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| rk-counter | 11,132 | 11,049 (−83) | 1.6 → 2.8 s | 10,244 | 10,185 (−59) | 1.1 → 3.3 s |
+| rk-ssr | 9,108 | 9,057 (−51) | 0.9 → 1.7 s | 8,288 | 8,241 (−47) | 1.3 → 1.9 s |
+| rk-all | 21,245 | 21,131 (−114) | 4.8 → 7.2 s | 19,483 | 19,320 (−163) | 5.4 → 8.4 s |
+| preact | 6,189 | 6,133 (−56) | 0.8 → 1.7 s | 5,696 | 5,659 (−37) | 1.0 → 1.5 s |
+| lodash | 29,232 | 28,995 (−237) | 13 → 22 s | 25,934 | 25,543 (−391) | 14 → 24 s |
+| vue | 45,047 | 44,477 (−570) | 13 → 26 s | 40,925 | 40,529 (−396) | 17 → 27 s |
+| react | 65,963 | 65,322 (−641) | 17 → 29 s | 57,262 | 56,646 (−616) | 27 → 44 s |
+| zod | 92,284 | 91,855 (−429) | 15 → 24 s | 76,035 | 75,667 (−368) | 30 → 49 s |
+| d3 | 90,198 | 88,495 (−1,703) | 28 → 43 s | 76,835 | 75,930 (−905) | 43 → 79 s |
+| three | 182,598 | 181,227 (−1,371) | 37 → 57 s | 149,219 | 148,390 (−829) | 71 → 117 s |
+
+Since then the default is 6 passes (12 with `--estimator zlib`, which has no swaps). At equal time, `--passes 6` with swaps takes about as long as 12 passes without and is smaller on all ten (for
+example react 65,513, d3 88,649, three 181,356 gzip). Across five starts (`input`, `frequency`, `seed:1..3`) the whole
+range moves down (on eight of ten bundles the worst start with swaps beats the best start without), but the spread
+between starts does not narrow consistently: 0.1–1.0% of the gzip size before and after. Details: `bench/results.md`.
 
 ## Brotli and both (`--target`, 2026-12-17)
 

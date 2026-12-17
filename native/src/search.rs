@@ -134,6 +134,36 @@ pub fn frequency_names(a: &Analysis) -> Vec<String> {
     names.into_iter().map(|n| n.unwrap()).collect()
 }
 
+/// A start for testing how much the result depends on where the search begins: `base` with about a quarter of the
+/// free bindings renamed to another free name no longer than theirs, chosen by a pseudo-random generator seeded
+/// with `seed`.
+pub fn perturbed_names(a: &Analysis, base: &[String], seed: u64) -> Vec<String> {
+    let nl = name_list(&a.free, 4000);
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x2545_F491_4F6C_DD1D);
+    let mut rnd = || {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut names = base.to_vec();
+    for i in 0..a.bindings.len() {
+        if a.bindings[i].fixed.is_some() || rnd() % 4 != 0 {
+            continue;
+        }
+        let max = nl.partition_point(|n| n.len() <= names[i].len());
+        for _ in 0..20 {
+            let c = &nl[(rnd() % max.max(1) as u64) as usize];
+            if c.len() <= names[i].len() && a.conf[i].iter().all(|&j| names[j as usize] != *c) {
+                names[i] = c.clone();
+                break;
+            }
+        }
+    }
+    names
+}
+
 pub(crate) struct Renderer<'a> {
     a: &'a Analysis,
     occ: Vec<(u32, u32, u32, Kind)>,

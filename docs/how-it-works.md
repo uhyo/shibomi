@@ -57,11 +57,18 @@ The search starts from a set of names (the *start*) and improves it pass by pass
 2. **A pass** visits the bindings that can be renamed, most-used first. For each one it takes up to 10 candidate names
    that are free (no collision) and no longer than the current name, estimates how large the compressed file would
    be with each, and keeps the best. So the search never makes a name longer.
+
+   It also tries a few **swaps**: when the name that would fit best is already taken by one other variable that
+   collides with this one, the two trade names, if the other variable can take this one's name. Without swaps, a
+   pass that renames one variable at a time often gets stuck with two variables each holding the name the other
+   should have. Swaps make the result about 0.5–2% smaller again on real bundles and cost about 1.5–2 times the time
+   per pass. Names that the file also uses for globals are never traded.
 3. **After each pass**, the whole file is compressed for real, with the compressor and level you asked for. The best
    version so far is remembered, starting with the input itself. The estimate in step 2 is close but not perfect, so
    a pass can occasionally make the real size a little worse; the remembered best is what comes out. That is why the
    result is never larger than the input.
-4. Passes repeat until 12 have run (`passes`) or a pass changes nothing.
+4. Passes repeat until 6 have run (`passes`; 12 when the search runs in JavaScript, which has no swaps) or a pass
+   changes nothing.
 
 The order of the work is fixed: candidates of one binding are estimated in parallel, but the choice between them does
 not depend on which finishes first. The same input and options always give the same output, whatever the machine.
@@ -136,7 +143,8 @@ own names.
 - **Only names.** shibomi does not reprint or restructure code (apart from the optional shape step). Run it after your
   minifier, not instead of one.
 - **Search, not proof.** On large files the search is still finding improvements when it stops. More passes usually
-  help a little; the default is a balance with build time.
+  help a little; the default is a balance with build time. Different starts end up about 0.1–1% apart, so the result
+  is a good one, not the best one.
 - **zlib versions differ slightly.** Node's zlib and the standard zlib in the binary give sizes up to about 200 bytes
   apart on large files. Final choices are measured with Node's.
 - **Plain JavaScript.** The input must be JavaScript (no JSX or TypeScript), which every bundler's output is.
