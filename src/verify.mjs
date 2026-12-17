@@ -30,6 +30,8 @@ export function signature(code, sourceType) {
     if (n.type === 'PrivateIdentifier') { out.push('P:' + n.name); return }
     // Outside names and property keys are text, even where the parser shares one node between both sides.
     const text = (x) => 'N:' + (x.type === 'Identifier' ? x.name : JSON.stringify(x.value))
+    // `export function f` / `export const {a}`: the declared names are also the names seen from outside.
+    if (n.type === 'ExportNamedDeclaration' && n.declaration) out.push('exports', ...declaredNames(n.declaration).map((x) => 'N:' + x))
     if (n.type === 'ExportSpecifier') { out.push('local'); walk(n.local); out.push('exported', text(n.exported)); return }
     if (n.type === 'ImportSpecifier') { out.push('imported', text(n.imported), 'local'); walk(n.local); return }
     if ((n.type === 'Property' || n.type === 'MethodDefinition' || n.type === 'PropertyDefinition') && !n.computed && n.key.type === 'Identifier') {
@@ -48,6 +50,21 @@ export function signature(code, sourceType) {
   }
   walk(ast)
   return out.join(' ')
+}
+
+function declaredNames(d) {
+  if (d.type === 'FunctionDeclaration' || d.type === 'ClassDeclaration') return d.id ? [d.id.name] : []
+  const out = []
+  const pat = (p) => {
+    if (!p) return
+    if (p.type === 'Identifier') out.push(p.name)
+    else if (p.type === 'ObjectPattern') for (const q of p.properties) pat(q.type === 'RestElement' ? q.argument : q.value)
+    else if (p.type === 'ArrayPattern') for (const q of p.elements) pat(q)
+    else if (p.type === 'RestElement') pat(p.argument)
+    else if (p.type === 'AssignmentPattern') pat(p.left)
+  }
+  if (d.type === 'VariableDeclaration') for (const v of d.declarations) pat(v.id)
+  return out
 }
 
 /** Throws a SyntaxError if either side does not parse. */

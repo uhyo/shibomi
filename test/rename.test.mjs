@@ -62,3 +62,19 @@ test('rename never makes the file larger and is deterministic', async () => {
   assert.equal(a.code, b.code)
   for (const s of a.report.starts) assert.equal(s.verified, true)
 })
+
+test('exported declarations are kept, their parameters are not', () => {
+  const src = `export function exportedFn(paramOne, { inner }) { const localOne = paramOne + inner; return localOne }
+export const { destA, destB: [destC, ...destRest] } = globalThis.source ?? { destB: [] }
+export class ExportedClass { method(argOne) { return argOne } }`
+  const A = analyze(src, { sourceType: 'module' })
+  const fixed = Object.fromEntries(A.bindings.map((b) => [b.name, b.fixed]))
+  for (const n of ['exportedFn', 'destA', 'destC', 'destRest', 'ExportedClass']) assert.equal(fixed[n], 'export-declaration', n)
+  for (const n of ['paramOne', 'inner', 'localOne', 'argOne']) assert.equal(fixed[n], null, n)
+})
+
+test('the check catches a renamed exported declaration', () => {
+  assert.equal(sameProgram('export function f(a){return a}', 'export function f(b){return b}', 'module'), true)
+  assert.equal(sameProgram('export function f(a){return a}', 'export function g(a){return a}', 'module'), false)
+  assert.equal(sameProgram('export const {a,b:[c]}=o', 'export const {a,b:[d]}=o', 'module'), false)
+})

@@ -1,5 +1,7 @@
 //! shibomi-native <in.js> [-o out.js] [--source-type auto|module|script] [--passes N] [--candidates N]
-//!   [--starts input,frequency] [--threads N] [--serial] [--estimator model|zlib]
+//!   [--starts input,frequency] [--threads N] [--serial] [--estimator model|zlib] [--names names.json]
+//! `--names` writes the chosen name of every binding, in analysis order, as a JSON array of strings (the JS side uses
+//! it to write the file and its source map itself).
 //! `--estimator model` (default) prices names with the incremental DEFLATE model in model.rs; `zlib` compresses
 //! each candidate's surroundings with real zlib (the original method, same as the JS version).
 //! Prints a JSON report on stderr. Verification is left to the JS side (src/verify.mjs).
@@ -26,6 +28,7 @@ fn main() {
     let threads: usize = opt("--threads").map_or(0, |v| v.parse().unwrap());
     let starts = opt("--starts").unwrap_or_else(|| "input,frequency".into());
     let dump = opt("--dump");
+    let names_out = opt("--names");
     let estimator = opt("--estimator").unwrap_or_else(|| "model".into());
     let serial = if let Some(i) = args.iter().position(|a| a == "--serial") {
         args.remove(i);
@@ -97,6 +100,11 @@ fn main() {
     if let Some(p) = out {
         std::fs::write(p, &code_out).expect("write");
     }
+    if let Some(p) = names_out {
+        let chosen: &Vec<String> = if best.1 == usize::MAX { &input_names } else { &results[best.1].names };
+        let items: Vec<String> = chosen.iter().map(|n| json_string(n)).collect();
+        std::fs::write(p, format!("[{}]", items.join(","))).expect("write names");
+    }
     eprintln!(
         "{{\"module\":{},\"bindings\":{},\"fixed\":{:?},\"analyzeMs\":{},\"input\":{},\"output\":{},\"bestStart\":\"{}\",\"totalMs\":{},\"starts\":[{}]}}",
         a.module,
@@ -109,4 +117,24 @@ fn main() {
         t0.elapsed().as_millis(),
         starts_json.join(",")
     );
+}
+
+/// A JSON string literal; everything outside printable ASCII is written as \u escapes.
+fn json_string(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            ' '..='~' => o.push(c),
+            _ => {
+                let mut b = [0u16; 2];
+                for u in c.encode_utf16(&mut b) {
+                    o.push_str(&format!("\\u{:04x}", u));
+                }
+            }
+        }
+    }
+    o.push('"');
+    o
 }

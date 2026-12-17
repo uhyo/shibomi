@@ -6,8 +6,11 @@ as `src/search.mjs`. It writes the renamed file; checking it is left to the JS v
 ```sh
 cargo build --release            # needs rustc 1.98 or newer (oxc 0.163)
 target/release/shibomi-native in.js -o out.js --source-type module [--passes 12] [--starts input,frequency]
-                                 [--candidates 10] [--threads N] [--serial] [--dump analysis.txt]
+                                 [--candidates 10] [--threads N] [--serial] [--dump analysis.txt] [--names names.json]
 ```
+
+`--names` writes the chosen name of every binding, in analysis order, as a JSON array. The JS side (`--native` in the
+CLI, `native` in the plugin) uses it to check the result with its own verifier and to build source maps.
 
 A JSON report goes to stderr. The terser start is not ported.
 
@@ -15,7 +18,9 @@ A JSON report goes to stderr. The terser start is not ported.
 
 - **Analysis.** `--dump` prints every binding (name, references, fixed reason, occurrence positions and kinds) and its
   conflict set. `node scripts/dump-analysis.mjs in.js` prints the same table from the Babel analysis. On rk-counter,
-  rk-all, preact, lodash, vue, react, zod, d3 and three the two tables are identical.
+  rk-all, preact, lodash, vue, react, zod, d3 and three the two tables are identical. (Until 2026-12-17 oxc's
+`ExportDeclaration` node hid `export function f` / `export const x` from the Rust analysis, so those names were not
+kept; bundles that end in an `export { … }` list were not affected.)
 - **Search.** Same order, candidates, window and dictionary. The candidates of one binding are estimated in parallel
   and the first strictly smaller one wins, as in a serial run, so the output does not depend on the number of threads
   (`--serial` gives byte-identical output).

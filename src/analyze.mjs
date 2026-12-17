@@ -61,10 +61,11 @@ export function analyze(code, { sourceType = 'auto' } = {}) {
   for (const s of evalScopes) for (let x = s; x; x = x.parent) tainted.add(x)
   bindings.forEach((b, i) => {
     b.i = i; b.si = info(b.scope); b.si.decl.push(i)
-    const path = b.scope.getBinding(b.name)?.path
+    const binding = b.scope.getBinding(b.name), path = binding?.path
     if (tainted.has(b.scope)) b.fixed = 'eval-or-with'
     else if (sourceType === 'script' && b.scope.path.isProgram()) b.fixed = 'script-global'
-    else if (path && path.parentPath?.parentPath?.isExportNamedDeclaration?.() || path?.parentPath?.isExportNamedDeclaration?.()) b.fixed = 'export-declaration'
+    // `export function f`, `export class C`, `export const x` (not the parameters of an exported function)
+    else if (binding?.kind !== 'param' && (path?.parentPath?.isExportNamedDeclaration() || (path?.isVariableDeclarator() && path.parentPath?.parentPath?.isExportNamedDeclaration()))) b.fixed = 'export-declaration'
     else if (b.name === 'arguments') b.fixed = 'arguments'
     delete b.scope
   })
@@ -82,16 +83,31 @@ export function analyze(code, { sourceType = 'auto' } = {}) {
   return { code, sourceType, bindings, conf, freeNames: free, fixedReasons }
 }
 
-export function emit({ code, bindings }, names) {
-  const edits = []
-  for (const b of bindings) for (const id of b.ids) {
+/**
+ * The text changes that `names` make, sorted by position and without overlaps. Each is
+ * { start, end, text, kind, from, to, at }: replace code[start..end) by text; `at` is where the new name starts in text.
+ * Occurrences whose binding keeps its name are left out.
+ */
+export function edits({ bindings }, names) {
+  const out = []
+  for (const b of bindings) {
     const nn = names[b.i]
-    edits.push([id.start, id.end, nn === b.name ? nn : id.kind === 'shorthand' ? `${b.name}:${nn}` : id.kind === 'export' ? `${nn} as ${b.name}` : id.kind === 'import' ? `${b.name} as ${nn}` : nn])
+    if (nn === b.name) continue
+    for (const id of b.ids) {
+      const [text, at] = id.kind === 'shorthand' ? [`${b.name}:${nn}`, b.name.length + 1] : id.kind === 'export' ? [`${nn} as ${b.name}`, 0] : id.kind === 'import' ? [`${b.name} as ${nn}`, b.name.length + 4] : [nn, 0]
+      out.push({ start: id.start, end: id.end, text, kind: id.kind, from: b.name, to: nn, at })
+    }
   }
-  edits.sort((a, b) => a[0] - b[0])
+  out.sort((a, b) => a.start - b.start)
+  const kept = []
+  for (const e of out) if (!kept.length || e.start >= kept[kept.length - 1].end) kept.push(e)
+  return kept
+}
+
+export function emit(A, names) {
   let out = '', last = 0
-  for (const [s, e, t] of edits) { if (s < last) continue; out += code.slice(last, s) + t; last = e }
-  return out + code.slice(last)
+  for (const e of edits(A, names)) { out += A.code.slice(last, e.start) + e.text; last = e.end }
+  return out + A.code.slice(last)
 }
 
 /** Candidate names, shortest first. Free (global) names and keywords are never used. */
