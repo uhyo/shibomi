@@ -1,6 +1,7 @@
 # shibomi
 
-**Status: prototype.** Not published.
+**Status: experimental.** Not yet published to npm. The output is checked before it is written (see
+[What it guarantees](#what-it-guarantees)), but the options and the library API may still change.
 
 shibomi renames the local variables of an already-minified JavaScript file so that the file compresses smaller with
 gzip (or brotli). It does not make the file shorter; it makes it more repetitive.
@@ -13,12 +14,30 @@ On ten real bundles (riakuto, preact, lodash-es, vue, react + react-dom, zod, d3
 minified output gave 1.5–5.3% smaller gzip than esbuild alone, and was smaller than terser's mangler on all but zod.
 See [Results](#results).
 
+## Install
+
+```sh
+npm install --save-dev shibomi
+```
+
+Node.js 22 or later. The search runs in a prebuilt Rust binary, which npm installs with shibomi as an optional
+dependency for these platforms:
+
+| OS | CPU | Package |
+| --- | --- | --- |
+| Linux (glibc or musl; the binary is static) | x64, arm64 | `@shibomi/linux-x64`, `@shibomi/linux-arm64` |
+| macOS | x64, arm64 | `@shibomi/darwin-x64`, `@shibomi/darwin-arm64` |
+| Windows | x64, arm64 | `@shibomi/win32-x64`, `@shibomi/win32-arm64` |
+
+Elsewhere, or when optional dependencies are not installed (`--omit=optional`), shibomi searches in JavaScript
+instead: same checks, 5–10 times slower, usually a little less saving, and no `--shape`. `SHIBOMI_NATIVE=/path/to/shibomi-native`
+points it at a binary of your own; `SHIBOMI_NATIVE=0` turns the binary off.
+
 ## Usage
 
 ```sh
-npm install
-node bin/shibomi.mjs dist/bundle.min.js -o dist/bundle.shibomi.js
-# gzip: 22446 -> 21391 B (-1055), best start: frequency
+npx shibomi dist/bundle.min.js -o dist/bundle.shibomi.js
+# gzip: 22446 -> 21391 B (-1055), best start: native; search: native
 ```
 
 | Option | Default | |
@@ -33,7 +52,7 @@ node bin/shibomi.mjs dist/bundle.min.js -o dist/bundle.shibomi.js
 | `--source-type <t>` | `auto` | `module` or `script`. `auto` treats a file with no `import`/`export` as a script and keeps its top-level names. Pass `module` for ES module bundles that have no exports. |
 | `--source-map` | | Write `<output>.map` and point the output's `sourceMappingURL` at it. Needs `-o`. The input's own map is read from its `sourceMappingURL` comment (a file or a `data:` URL) or from `<input>.map`, and the new map points through it to the original sources. |
 | `--input-source-map <file>` | | Use this file as the input's map. |
-| `--native <path>` | | Search with the Rust binary (`native/target/release/shibomi-native`, see `native/README.md`) instead of in JS. About 5–10 times faster and usually smaller; has its own gzip and Brotli models. Its names are still checked by the JS verifier. |
+| `--native <auto\|off\|path>` | `auto` | Where the search runs. `auto`: the prebuilt Rust binary (see [Install](#install)), or JS when there is none or when `--seconds` or the `terser` start is given, which only the JS search supports. `off`: always JS. A path: that `shibomi-native` binary. The Rust search is about 5–10 times faster and usually smaller, and has its own gzip and Brotli models (see `native/README.md`); its names are still checked by the JS verifier. |
 | `--report` | | JSON report on stderr. |
 | `-v` | | Progress on stderr. |
 
@@ -41,7 +60,8 @@ As a library:
 
 ```js
 import { rename } from 'shibomi'
-const { code, report } = await rename(source, { target: 'gzip', starts: ['input', 'frequency'] })
+const { code, report } = await rename(source, { target: 'gzip', native: 'auto' })
+// native: 'auto' uses the prebuilt binary when there is one; leave it out (or false) to search in JS.
 // With a source map: map is an object (version 3) that points through inputSourceMap to the original sources.
 const { code, map } = await rename(source, { sourceMap: true, inputSourceMap, file: 'bundle.js' })
 ```
@@ -53,7 +73,7 @@ const { code, map } = await rename(source, { sourceMap: true, inputSourceMap, fi
 ```js
 // vite.config.js (Vite 7 or 8)
 import shibomi from 'shibomi/plugin'
-export default { plugins: [shibomi({ native: 'path/to/shibomi-native' })] }
+export default { plugins: [shibomi()] }
 
 // rolldown.config.js / rollup.config.js: the same, in `plugins`
 // (Rollup: put it after a minifier such as @rollup/plugin-terser, in `output.plugins` or `plugins`)
@@ -61,7 +81,7 @@ export default { plugins: [shibomi({ native: 'path/to/shibomi-native' })] }
 
 | Option | Default | |
 | --- | --- | --- |
-| `native` | none | Path to the Rust binary. Without it the search runs in JS, which is much slower. |
+| `native` | `'auto'` | As `--native`: `'auto'`, `false` (JS), or the path of a binary. |
 | `target`, `level`, `starts`, `passes`, `seconds`, `candidates` | as the CLI | |
 | `include`, `exclude` | all `.js`, `.mjs`, `.cjs` | String (substring of the file name), RegExp, function or array of these. |
 | `minSize` | `0` | Skip chunks smaller than this many bytes. |
@@ -81,7 +101,7 @@ Notes:
   are not touched, so the links between chunks stay right.
 - A chunk whose renaming fails is left as the bundler wrote it, with a warning.
 
-## Shape changes (`--shape`, needs `--native`)
+## Shape changes (`--shape`, needs the Rust binary)
 
 With `--shape` (plugin: `shape: true`), shibomi first rewrites a few things whose spelling does not matter, choosing
 for each the spelling that compresses best, and then renames as usual. Every change keeps the meaning without knowing
@@ -237,3 +257,36 @@ total, every chunk taken from the cache.
   and 174 B. Object properties and class members are never reordered (that would be observable).
 - Index source maps (with `sections`) are not supported.
 - Plain JavaScript only (no JSX or TypeScript), parsed as the latest ECMAScript.
+- The run time grows with the bundle: a few seconds for 100 KB, tens of seconds for 600 KB (Rust, four cores). The
+  plugin's cache makes rebuilds of unchanged chunks free.
+
+## Development
+
+```sh
+npm ci
+npm run build:native     # cargo build --release in native/ (needs a recent stable Rust); the tests and the CLI find it
+npm test                 # JS tests; the tests of the Rust search are skipped when there is no binary
+npm run test:browser     # builds two apps with and without shibomi and compares them in Chrome (CHROME_PATH to use another)
+npm run smoke            # packs and installs shibomi into an empty project and runs it (JS search)
+node scripts/platform-package.mjs x86_64-unknown-linux-musl <binary> <dir> && npm run smoke -- <dir>   # same, with a binary
+```
+
+CI (`.github/workflows/ci.yml`) runs all of these on Linux x64 for every pull request.
+
+### Releasing
+
+1. Set `version` in package.json, merge, and push the tag `v<version>`.
+2. `.github/workflows/release.yml` builds `shibomi-native` on each platform's own runner (Windows arm64 is
+   cross-compiled and not run), runs the tests and the smoke test with each binary, makes the six platform packages
+   (`scripts/platform-package.mjs`), adds them to shibomi's `optionalDependencies` at the same version
+   (`scripts/release-prepare.mjs`, which also checks that the tag matches), and publishes the platform packages, then
+   shibomi. A version that npm already has is skipped.
+3. Publishing uses npm's trusted publishing, so each of the seven packages has to name this repository, `release.yml`
+   and the environment `npm` in its settings on npmjs.com. npm lets a package name a trusted publisher only once it
+   exists, so the first version is published by hand: run the workflow by hand (Actions → Release → Run workflow),
+   which does everything but publish, and `npm publish --access public` each tarball of its `tarballs` artifact,
+   the platform packages first.
+
+## License
+
+Not chosen yet.

@@ -25,10 +25,14 @@ Options:
                           The input's map is read from its sourceMappingURL comment (a file or a data: URL) or
                           <input>.map; without one, the map points into the input file itself.
   --input-source-map <f>  Read the input's map from this file instead
-  --native <path>         Search with the Rust build of shibomi (native/target/release/shibomi-native)
+  --native <path|auto|off>
+                          Where the search runs: auto uses the prebuilt Rust binary installed with shibomi (or a
+                          local build in native/target/release) and falls back to JS when there is none or when
+                          --seconds or the terser start is given; off always searches in JS; a path names a
+                          shibomi-native binary (default: auto)
   --shape                 Before renaming, write the code in another shape that compresses smaller: reorder
                           function declarations and pick among same-length spellings of comparisons, conditions
-                          and && / || chains. Checked separately. Needs --native.
+                          and && / || chains. Checked separately. Needs the Rust binary.
   --shape-kinds <list>    Which shape changes (default: order,eq,const,chain,branch; also: quote)
   --shape-passes <n>      Most passes of the shape search (default: 6)
   --no-verify             Skip the independent check (not recommended)
@@ -43,7 +47,7 @@ const { values, positionals } = parseArgs({
     start: { type: 'string', default: 'input,frequency' }, passes: { type: 'string', default: '12' }, seconds: { type: 'string' },
     candidates: { type: 'string', default: '10' }, 'source-type': { type: 'string', default: 'auto' },
     'no-verify': { type: 'boolean', default: false }, 'source-map': { type: 'boolean', default: false },
-    'input-source-map': { type: 'string' }, native: { type: 'string' }, report: { type: 'boolean', default: false },
+    'input-source-map': { type: 'string' }, native: { type: 'string', default: 'auto' }, report: { type: 'boolean', default: false },
     shape: { type: 'boolean', default: false }, 'shape-kinds': { type: 'string' }, 'shape-passes': { type: 'string' },
     verbose: { type: 'boolean', short: 'v', default: false }, help: { type: 'boolean', short: 'h', default: false },
   },
@@ -52,7 +56,7 @@ if (values.help || positionals.length !== 1) { console.error(help); process.exit
 if (!['gzip', 'brotli', 'both'].includes(values.target)) { console.error('--target must be gzip, brotli or both'); process.exit(2) }
 
 if (values['source-map'] && !values.output) { console.error('--source-map needs -o'); process.exit(2) }
-if ((values.shape || values['shape-kinds']) && !values.native) { console.error('--shape needs --native'); process.exit(2) }
+if ((values.shape || values['shape-kinds']) && values.native === 'off') { console.error('--shape needs the Rust binary (not --native off)'); process.exit(2) }
 
 const inputFile = positionals[0]
 const input = readFileSync(inputFile, 'utf8')
@@ -92,4 +96,4 @@ if (values['source-map']) {
 if (values.output) writeFileSync(values.output, code); else process.stdout.write(code)
 if (values.report) console.error(JSON.stringify(report, null, 2))
 else console.error(`${Object.keys(report.inputSizes).map((k) => `${k}: ${report.inputSizes[k]} -> ${report.outputSizes[k]} B (${report.outputSizes[k] - report.inputSizes[k]})`).join(', ')}, best start: ${report.bestStart}` +
-  (report.shape ? `; shape ${report.shape.output - report.shape.input} B${report.shape.kept ? ` (kept as is: ${report.shape.kept})` : ''}` : ''))
+  (report.shape ? `; shape ${report.shape.output - report.shape.input} B${report.shape.kept ? ` (kept as is: ${report.shape.kept})` : ''}` : '') + `; search: ${report.engine}`)

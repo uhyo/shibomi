@@ -1,2 +1,4 @@
 node_modules/
 native/target/
+dist-npm/
+tarballs/

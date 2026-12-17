@@ -23,6 +23,15 @@ A JSON report goes to stderr. The terser start is not ported.
 offsets, written by `src/shape.mjs`; the result is the chosen alternative of every site and the new order of every
 list. `SHIBOMI_NEIGHBORS` (default 8) sets how many likely places each function is tried at per pass.
 
+## Release builds
+
+The npm packages carry one binary per platform (see `src/platforms.mjs` and `.github/workflows/release.yml`).
+zlib is built from `libz-sys`'s bundled source and linked in, so the binary needs no libz where it runs. Linux
+binaries target musl and are fully static, so they run on glibc and musl systems alike; on musl the binary uses
+mimalloc, because musl's allocator made the search about 7 times slower (rollup's 430 KB bundle, 3 passes: 71 s
+against 10 s). The static build, the musl build and the earlier dynamically linked build wrote byte-identical
+output on the bundles tried.
+
 ## What is the same as the JS version
 
 - **Analysis.** `--dump` prints every binding (name, references, fixed reason, occurrence positions and kinds) and its
