@@ -1418,6 +1418,126 @@ fn pieces_for(a: &Analysis, i: usize, name: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Which names are written next to which bytes: for every identifier in the text that is one of the candidate names,
+/// the 3 bytes before it, the 3 bytes after it, and both.
+#[derive(Default)]
+struct Ctx {
+    pre: HashMap<u32, Vec<(u16, u32)>>,
+    post: HashMap<u32, Vec<(u16, u32)>>,
+    both: HashMap<u64, Vec<(u16, u32)>>,
+}
+
+fn is_id(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+fn key3(b: &[u8]) -> u32 {
+    (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32
+}
+
+impl Ctx {
+    fn build(t: &[u8], nl: &HashMap<&[u8], u16>) -> Ctx {
+        let mut pre: HashMap<u32, HashMap<u16, u32>> = HashMap::new();
+        let mut post: HashMap<u32, HashMap<u16, u32>> = HashMap::new();
+        let mut both: HashMap<u64, HashMap<u16, u32>> = HashMap::new();
+        let n = t.len();
+        let mut p = 0;
+        while p < n {
+            if !is_id(t[p]) {
+                p += 1;
+                continue;
+            }
+            let mut e = p;
+            while e < n && is_id(t[e]) {
+                e += 1;
+            }
+            if !t[p].is_ascii_digit() {
+                if let Some(&k) = nl.get(&t[p..e]) {
+                    let a = if p >= 3 { Some(key3(&t[p - 3..p])) } else { None };
+                    let z = if e + 3 <= n { Some(key3(&t[e..e + 3])) } else { None };
+                    if let Some(a) = a {
+                        *pre.entry(a).or_default().entry(k).or_default() += 1;
+                    }
+                    if let Some(z) = z {
+                        *post.entry(z).or_default().entry(k).or_default() += 1;
+                    }
+                    if let (Some(a), Some(z)) = (a, z) {
+                        *both.entry((a as u64) << 24 | z as u64).or_default().entry(k).or_default() += 1;
+                    }
+                }
+            }
+            p = e;
+        }
+        fn fin<K: std::hash::Hash + Eq>(m: HashMap<K, HashMap<u16, u32>>) -> HashMap<K, Vec<(u16, u32)>> {
+            m.into_iter()
+                .map(|(k, v)| {
+                    let mut v: Vec<(u16, u32)> = v.into_iter().collect();
+                    v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+                    v.truncate(24);
+                    (k, v)
+                })
+                .collect()
+        }
+        Ctx { pre: fin(pre), post: fin(post), both: fin(both) }
+    }
+    /// Candidate names (indexes into the name list) for a binding at `occ`, best first, no longer than `max_len`.
+    fn rank(&self, t: &[u8], occ: &[(usize, usize)], nl: &[String], max_len: usize) -> Vec<usize> {
+        let mut score: HashMap<u16, u32> = HashMap::new();
+        let n = t.len();
+        let step = (occ.len() / 48).max(1);
+        for &(s, e) in occ.iter().step_by(step) {
+            let a = if s >= 3 { Some(key3(&t[s - 3..s])) } else { None };
+            let z = if e + 3 <= n { Some(key3(&t[e..e + 3])) } else { None };
+            let mut add = |v: Option<&Vec<(u16, u32)>>, w: u32| {
+                if let Some(v) = v {
+                    for &(k, c) in v {
+                        *score.entry(k).or_default() += w * c.min(16);
+                    }
+                }
+            };
+            if let Some(a) = a {
+                add(self.pre.get(&a), 1);
+            }
+            if let Some(z) = z {
+                add(self.post.get(&z), 1);
+            }
+            if let (Some(a), Some(z)) = (a, z) {
+                add(self.both.get(&((a as u64) << 24 | z as u64)), 2);
+            }
+        }
+        let mut v: Vec<(u16, u32)> = score.into_iter().filter(|&(k, _)| nl[k as usize].len() <= max_len).collect();
+        v.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+        v.into_iter().map(|(k, _)| k as usize).collect()
+    }
+}
+
+/// The binding that `i` could swap names with to take `name`: the only binding of `i`'s conflict set named `name`,
+/// not fixed, and free to take `i`'s name. Neither name may be a global's: the conflict sets do not cover globals (no
+/// candidate is ever named like one), and the input may give a global's name to a binding that cannot see it.
+fn swap_partner(a: &Analysis, names: &[String], i: usize, name: &str) -> Option<usize> {
+    if a.free.contains(&names[i]) || a.free.contains(name) {
+        return None;
+    }
+    let mut j = None;
+    for &k in &a.conf[i] {
+        let k = k as usize;
+        if names[k] == name {
+            if j.is_some() || a.bindings[k].fixed.is_some() {
+                return None;
+            }
+            j = Some(k);
+        }
+    }
+    let j = j?;
+    let cur = &names[i];
+    for &k in &a.conf[j] {
+        let k = k as usize;
+        if k != i && names[k] == *cur {
+            return None;
+        }
+    }
+    Some(j)
+}
+
 pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
     let t0 = Instant::now();
     let target = opts.target;
@@ -1444,19 +1564,11 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
         (0..a.bindings.len()).filter(|&i| a.bindings[i].fixed.is_none() && span[i] < 200000).collect();
     order.sort_by(|&x, &y| a.bindings[y].refs.cmp(&a.bindings[x].refs).then(x.cmp(&y)));
     let mut pass_log = Vec::new();
-    // Hybrid (gzip only): the model ranks the candidates, real zlib (as in search.rs) checks the current name and
-    // the top `topk`.
-    let topk = if target == Target::Gzip { env("SHIBOMI_TOPK", 0) } else { 0 };
-    let r = crate::search::Renderer::new(a);
-    let len = a.code.len();
-    let mut zspan = vec![(0usize, 0usize); a.bindings.len()];
-    for (i, b) in a.bindings.iter().enumerate() {
-        zspan[i] = (b.ids.iter().map(|o| o.start).min().unwrap() as usize, b.ids.iter().map(|o| o.end).max().unwrap() as usize);
-    }
-    let ratio = len as f64 / (emit(a, &names).len().max(1)) as f64;
-    let dict_back = ((opts.dict_size + 8000) as f64 * ratio).ceil() as usize;
-    let ztail = (opts.tail as f64 * ratio).ceil() as usize;
-    let mut zdict = Vec::new();
+    let ctx_n = env("SHIBOMI_CTX", 0);
+    let swap_n = env("SHIBOMI_SWAPS", 3);
+    let nl_index: HashMap<&[u8], u16> = nl.iter().enumerate().map(|(k, n)| (n.as_bytes(), k as u16)).collect();
+    let mut nswaps = 0usize;
+    let swap_ref = env("SHIBOMI_SWAPREF", 0) == 1;
     let mut acc_ms = 0f64;
     let mut prof = [0f64; 8];
     let check = std::env::var("SHIBOMI_CHECK").is_ok();
@@ -1485,6 +1597,7 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
         };
         prof[2] += tn.elapsed().as_secs_f64() * 1e3;
         let mut opos = occ_positions(a, &names);
+        let ctx = if ctx_n > 0 || swap_n > 0 { Ctx::build(&sts[0].t, &nl_index) } else { Ctx::default() };
         if passes == 1 && env("SHIBOMI_DIAG", 0) > 0 {
             diag(a, &names, &sts[0], &opos, &order, &nl, opts, env("SHIBOMI_DIAG", 0));
             std::process::exit(0);
@@ -1510,66 +1623,120 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
                 }
                 cands.push(c.as_str());
             }
-            if cands.len() == 1 {
+            // More candidates from the text around the binding's occurrences: names written elsewhere after the same
+            // bytes, or before the same bytes, as one of its occurrences (renaming to one of them makes a longer
+            // match). A name held by one conflicting binding of the same length becomes a swap.
+            let mut swaps: Vec<(usize, &str)> = Vec::new();
+            if ctx_n > 0 || swap_n > 0 {
+                let ranked = ctx.rank(&sts[0].t, &opos[i], &nl, cur.len());
+                let mut added = 0usize;
+                for k in ranked {
+                    let c = nl[k].as_str();
+                    if c == cur || cands.contains(&c) {
+                        continue;
+                    }
+                    if !used.contains(c) {
+                        if added < ctx_n {
+                            cands.push(c);
+                            added += 1;
+                        }
+                    } else if swaps.len() < swap_n && c.len() == cur.len() {
+                        if let Some(j) = swap_partner(a, &names, i, c) {
+                            swaps.push((j, c));
+                        }
+                    }
+                    if added >= ctx_n && swaps.len() >= swap_n {
+                        break;
+                    }
+                }
+            }
+            if cands.len() == 1 && swaps.is_empty() {
                 continue;
             }
-            tries += cands.len() - 1;
+            tries += cands.len() - 1 + swaps.len();
             let occ = &opos[i];
             let est = |c: &&str| -> Option<f64> {
                 let p = pieces_for(a, i, c);
-                let tq = Instant::now();
                 let ds: Vec<f64> = sts.iter().map(|st| trial(st, occ, &p, false).delta).collect();
-                TRIAL_NS.fetch_add(tq.elapsed().as_nanos() as usize, std::sync::atomic::Ordering::Relaxed);
                 // the current name is the reference: its "delta" is the model's own noise
                 if *c == cur.as_str() { Some(ds.iter().sum()) } else { target.score(&ds) }
             };
             let ds: Vec<Option<f64>> =
                 if opts.parallel { cands.par_iter().map(est).collect() } else { cands.iter().map(est).collect() };
+            let swap_occ = |j: usize, ni: &str, nj: &str| -> (Vec<(usize, usize)>, Vec<Vec<u8>>) {
+                let mut v: Vec<((usize, usize), Vec<u8>)> = opos[i].iter().copied().zip(pieces_for(a, i, ni)).collect();
+                v.extend(opos[j].iter().copied().zip(pieces_for(a, j, nj)));
+                v.sort_by_key(|x| x.0 .0);
+                v.into_iter().unzip()
+            };
+            let sest = |&(j, c): &(usize, &str)| -> Option<f64> {
+                let (o, p) = swap_occ(j, c, &cur);
+                let (_, p0) = swap_occ(j, &cur, c);
+                let ds: Vec<f64> = sts
+                    .iter()
+                    .map(|st| trial(st, &o, &p, false).delta - if swap_ref { trial(st, &o, &p0, false).delta } else { 0.0 })
+                    .collect();
+                target.score(&ds)
+            };
+            let sds: Vec<Option<f64>> =
+                if opts.parallel { swaps.par_iter().map(sest).collect() } else { swaps.iter().map(sest).collect() };
             let mut bk = 0;
-            if topk == 0 {
-                let mut bd = ds[0].unwrap_or(0.0);
-                for k in 1..ds.len() {
-                    if let Some(d) = ds[k] {
-                        if d < bd - 1e-9 {
-                            bd = d;
-                            bk = k;
-                        }
+            let mut bswap: Option<usize> = None;
+            let mut bd = ds[0].unwrap_or(0.0);
+            for k in 1..ds.len() {
+                if let Some(d) = ds[k] {
+                    if d < bd - 1e-9 {
+                        bd = d;
+                        bk = k;
                     }
                 }
-            } else {
-                let ds: Vec<f64> = ds.iter().map(|d| d.unwrap_or(f64::INFINITY)).collect();
-                let mut rank: Vec<usize> = (1..ds.len()).collect();
-                rank.sort_by(|&x, &y| ds[x].partial_cmp(&ds[y]).unwrap().then(x.cmp(&y)));
-                rank.truncate(topk);
-                rank.retain(|&k| ds[k] < 2.0 * 8.0);
-                if rank.is_empty() {
-                    continue;
-                }
-                let (s0, s1) = zspan[i];
-                zdict.clear();
-                r.render(s0.saturating_sub(dict_back), s0, &names, None, &mut zdict);
-                let d = if zdict.len() > opts.dict_size { &zdict[zdict.len() - opts.dict_size..] } else { &zdict[..] };
-                let to = (s1 + ztail).min(len);
-                let mut ks = vec![0usize];
-                ks.extend(rank);
-                let zest = |&k: &usize| {
-                    let mut body = Vec::with_capacity(to - s0 + 1024);
-                    r.render(s0, to, &names, Some((i, cands[k])), &mut body);
-                    crate::search::deflate_size(d, &body, opts.level)
-                };
-                let zs: Vec<usize> = if opts.parallel { ks.par_iter().map(zest).collect() } else { ks.iter().map(zest).collect() };
-                let mut bz = 0;
-                for q in 1..zs.len() {
-                    if zs[q] < zs[bz] {
-                        bz = q;
-                    }
-                }
-                bk = ks[bz];
             }
-            if bk == 0 {
+            let base = ds[0].unwrap_or(0.0);
+            for (k, d) in sds.iter().enumerate() {
+                if let Some(d) = d {
+                    if base + d < bd - 1e-9 {
+                        bd = base + d;
+                        bswap = Some(k);
+                    }
+                }
+            }
+            if bk == 0 && bswap.is_none() {
                 continue;
             }
             changed += 1;
+            if let Some(k) = bswap {
+                // swap: same lengths, so positions stay
+                let (j, c) = swaps[k];
+                let c = c.to_string();
+                let (o, p) = swap_occ(j, &c, &cur);
+                for st in sts.iter_mut() {
+                    let tr = trial(st, &o, &p, true);
+                    st.apply(&o, &p, &tr.windows);
+                }
+                names[i] = c;
+                names[j] = cur.clone();
+                since_rebuild += 1;
+                for st in sts.iter_mut() {
+                    for oo in o.iter() {
+                        for q in oo.0.saturating_sub(2)..oo.1 {
+                            if q + 2 < st.t.len() {
+                                let h = h3(&st.t[..], q);
+                                let l = st.overlay.entry(h).or_default();
+                                let at = l.partition_point(|&x| (x as usize) < q);
+                                l.insert(at, q as u32);
+                            }
+                        }
+                    }
+                    if since_rebuild >= 256 {
+                        st.index = Index::build(&st.t);
+                        st.overlay.clear();
+                    }
+                }
+                if since_rebuild >= 256 {
+                    since_rebuild = 0;
+                }
+                nswaps += 1;
+            } else {
             let new = cands[bk].to_string();
             let newp = pieces_for(a, i, &new);
             let ta = Instant::now();
@@ -1624,6 +1791,9 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
                 prof[4] += 1.0;
             }
             prof[1] += q1.elapsed().as_secs_f64() * 1e3;
+            acc_ms += ta.elapsed().as_secs_f64() * 1000.0;
+            }
+            let same_len = true;
             if check {
                 for st in &sts {
                     assert!(st.t == emit(a, &names), "text drift");
@@ -1637,7 +1807,6 @@ pub fn search_model(a: &Analysis, start: &[String], opts: &Opts) -> Result {
                 }
                 assert!(opos == occ_positions(a, &names), "occurrence drift");
             }
-            acc_ms += ta.elapsed().as_secs_f64() * 1000.0;
         }
         let tw = Instant::now();
         if let Some(p) = pending.take() {
@@ -2033,5 +2202,34 @@ pub fn search_shape(text: &[u8], sites: &[(usize, usize, Vec<Vec<u8>>)], lists: 
         changed: changed_total,
         ms: t0.elapsed().as_millis(),
         pass_log,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(a: &Analysis, name: &str, at: &str) -> usize {
+        let p = a.code.find(at).unwrap() as u32;
+        a.bindings.iter().position(|b| b.name == name && b.ids.iter().any(|o| o.start >= p && o.start < p + at.len() as u32)).unwrap()
+    }
+
+    #[test]
+    fn swap_never_moves_a_globals_name() {
+        // `n` is a global inside l; m's parameter may be called n (it cannot see that use), b's parameter may not.
+        let code = "export function b(t){function l(e){return[e,n]}function m(n){return n+t}return l(t)+m(t)}".to_string();
+        let a = crate::analyze::analyze(code, "module").unwrap();
+        assert!(a.free.contains("n"));
+        let names: Vec<String> = a.bindings.iter().map(|b| b.name.clone()).collect();
+        let (mp, bp) = (find(&a, "n", "m(n)"), find(&a, "t", "b(t)"));
+        assert!(a.conf[mp].contains(&(bp as u32)));
+        // m's n taking b's t would give b's parameter the name n, which l's global n would then see
+        assert_eq!(swap_partner(&a, &names, mp, "t"), None);
+        // the same swap seen from b's parameter: it would take n
+        assert_eq!(swap_partner(&a, &names, bp, "n"), None);
+        // with m's parameter renamed away from the global's name, the swap is fine
+        let mut n2 = names.clone();
+        n2[mp] = "x".into();
+        assert_eq!(swap_partner(&a, &n2, bp, "x"), Some(mp));
     }
 }

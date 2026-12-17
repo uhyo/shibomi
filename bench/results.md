@@ -125,3 +125,85 @@ lodash-es (17 functions), vue (reactivity, computed, compile, h), zod (parse suc
 formats, csv, hierarchy, shapes) and three (vectors, matrices, geometry, color) gave the same results as the esbuild
 output for every target, with and without `--shape`.
 
+
+## Name swaps in the native search (2026-12-17)
+
+Native binary, default settings unless noted (12 passes, starts `input,frequency`), 4 cores, `--source-type module`,
+same esbuild inputs. Sizes are Node gzip level 6 / Brotli quality 11. "before" is master before the change.
+
+### Default settings, gzip target
+
+| bundle | before gz / br | after gz / br | gzip change | time |
+| --- | --- | --- | ---: | --- |
+| riakuto Counter | 11,132 / 10,256 | 11,049 / 10,223 | −83 (−0.7%) | 1.6 → 2.8 s |
+| riakuto Counter SSR | 9,108 / 8,302 | 9,057 / 8,261 | −51 (−0.6%) | 0.9 → 1.7 s |
+| riakuto everything | 21,245 / 19,458 | 21,131 / 19,403 | −114 (−0.5%) | 4.8 → 7.2 s |
+| preact | 6,189 / 5,712 | 6,133 / 5,658 | −56 (−0.9%) | 0.8 → 1.7 s |
+| lodash-es | 29,232 / 26,133 | 28,995 / 25,963 | −237 (−0.8%) | 12.8 → 21.8 s |
+| vue | 45,047 / 41,192 | 44,477 / 40,689 | −570 (−1.3%) | 13.2 → 26.1 s |
+| react + react-dom | 65,963 / 57,720 | 65,322 / 57,186 | −641 (−1.0%) | 17.2 → 28.9 s |
+| zod | 92,284 / 76,448 | 91,855 / 76,105 | −429 (−0.5%) | 14.9 → 23.9 s |
+| d3 | 90,198 / 78,224 | 88,495 / 76,923 | −1,703 (−1.9%) | 27.6 → 43.4 s |
+| three | 182,598 / 150,862 | 181,227 / 149,846 | −1,371 (−0.8%) | 37.4 → 56.6 s |
+
+### Brotli target
+
+| bundle | before gz / br | after gz / br | Brotli change | time |
+| --- | --- | --- | ---: | --- |
+| riakuto Counter | 11,214 / 10,244 | 11,143 / 10,185 | −59 (−0.6%) | 1.1 → 3.3 s |
+| riakuto Counter SSR | 9,142 / 8,288 | 9,101 / 8,241 | −47 (−0.6%) | 1.3 → 1.9 s |
+| riakuto everything | 21,428 / 19,483 | 21,229 / 19,320 | −163 (−0.8%) | 5.4 → 8.4 s |
+| preact | 6,237 / 5,696 | 6,182 / 5,659 | −37 (−0.6%) | 1.0 → 1.5 s |
+| lodash-es | 29,995 / 25,934 | 29,688 / 25,543 | −391 (−1.5%) | 13.5 → 23.6 s |
+| vue | 45,636 / 40,925 | 45,148 / 40,529 | −396 (−1.0%) | 16.7 → 27.2 s |
+| react + react-dom | 66,918 / 57,262 | 66,243 / 56,646 | −616 (−1.1%) | 26.8 → 44.3 s |
+| zod | 92,981 / 76,035 | 92,572 / 75,667 | −368 (−0.5%) | 29.8 → 49.2 s |
+| d3 | 91,431 / 76,835 | 90,329 / 75,930 | −905 (−1.2%) | 43.1 → 79.4 s |
+| three | 184,900 / 149,219 | 184,198 / 148,390 | −829 (−0.6%) | 71.4 → 116.7 s |
+
+`--target both` on riakuto Counter SSR, preact, lodash-es and vue was smaller in both numbers too (for example vue
+45,159 / 40,973 → 44,711 / 40,593).
+
+### Same time
+
+gzip bytes and seconds. With swaps, 6 passes take about as long as 12 passes did before.
+
+| bundle | before, 12 passes | before, 24 passes | after, 6 passes |
+| --- | --- | --- | --- |
+| riakuto Counter | 11,132, 1.6 s | 11,132, 2.7 s | 11,050, 1.5 s |
+| riakuto Counter SSR | 9,108, 0.9 s | 9,108, 1.6 s | 9,057, 1.1 s |
+| riakuto everything | 21,245, 4.8 s | 21,235, 9.0 s | 21,167, 4.3 s |
+| preact | 6,189, 0.8 s | 6,189, 1.4 s | 6,133, 1.3 s |
+| lodash-es | 29,232, 12.8 s | 29,119, 22.4 s | 29,113, 14.3 s |
+| vue | 45,047, 13.2 s | 44,997, 24.0 s | 44,636, 12.6 s |
+| react + react-dom | 65,963, 17.2 s | 65,893, 33.0 s | 65,513, 16.2 s |
+| zod | 92,284, 14.9 s | 92,278, 28.6 s | 91,908, 12.5 s |
+| d3 | 90,198, 27.6 s | 90,181, 50.6 s | 88,649, 24.0 s |
+| three | 182,598, 37.4 s | 182,598, 60.1 s | 181,356, 32.5 s |
+
+### Spread across starts
+
+Each start run alone (`--starts X`): `input`, `frequency`, `seed:1`, `seed:2`, `seed:3`. gzip bytes, smallest–largest.
+
+| bundle | before | spread | after | spread |
+| --- | --- | ---: | --- | ---: |
+| riakuto Counter | 11,132–11,156 | 24 | 11,049–11,103 | 54 |
+| riakuto Counter SSR | 9,108–9,163 | 55 | 9,038–9,078 | 40 |
+| riakuto everything | 21,245–21,346 | 101 | 21,131–21,310 | 179 |
+| preact | 6,189–6,244 | 55 | 6,122–6,177 | 55 |
+| lodash-es | 29,221–29,503 | 282 | 28,995–29,049 | 54 |
+| vue | 45,027–45,121 | 94 | 44,477–44,873 | 396 |
+| react + react-dom | 65,894–66,486 | 592 | 65,307–65,396 | 89 |
+| zod | 92,284–92,964 | 680 | 91,855–92,434 | 579 |
+| d3 | 90,119–90,431 | 312 | 88,495–89,351 | 856 |
+| three | 182,598–183,291 | 693 | 181,227–181,955 | 728 |
+
+The whole range moves down, but the spread does not narrow consistently.
+
+### Checks
+
+`sameProgram` gave true for all 84 outputs above (both targets, 6 passes, every start, `--target both`). Runtime
+checks (jsdom) on lodash-es, zod, vue, preact, d3 and three gave the same results as the esbuild output for all 48
+of their outputs (react was checked by `sameProgram` only). An earlier version of the swap moved a name that the input
+also used for a global onto another binding (vue, `seed:3`), which `sameProgram` caught; swaps now leave such names
+alone, with a unit test (`cargo test`). Output is the same with `--serial`, `--threads 2` and the default.

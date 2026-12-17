@@ -157,7 +157,8 @@ source can see the new names.
 3. **Search.** Bindings are visited most-used first. For each one, up to 10 free names no longer than the current one
    are tried. Each try is scored by compressing only the text from the binding's first to last use plus 2 KiB, with
    the 32 KiB before it as a preset dictionary, which is close to what DEFLATE sees in the full file and about 6×
-   cheaper than compressing the whole file. The best-scoring name is kept.
+   cheaper than compressing the whole file. The best-scoring name is kept. The native search (`--native`) also tries swapping names with a
+   conflicting binding, which gets out of many dead ends a one-at-a-time rename cannot (see `native/README.md`).
 4. After each pass, the whole file is compressed with the real target and the best whole-file result is remembered.
    Passes repeat until `--passes` or nothing changes.
 5. Each start runs in its own worker thread; the output does not depend on whether they run in parallel.
@@ -248,6 +249,7 @@ total, every chunk taken from the cache.
 - **Search is slow on big files** and still improving when stopped: three (660 KB minified) has not converged after
   several minutes.
 - **The starting point matters**, by up to about 1% of the gzip size, and which start is best depends on the bundle.
+  Name swaps (native) lower every start's result but do not make them agree.
 - **Brotli.** Names chosen for gzip usually help brotli too, but less. With `native`, `--target brotli` uses a cost
   model of Brotli itself (see `native/README.md`); without it, the per-name estimate is still DEFLATE-based and only
   whole-file results are measured with brotli. Brotli at quality 11 moves by tens of bytes on single renames for reasons

@@ -98,6 +98,7 @@ fn main() {
             let n = match s {
                 "input" => input_names.clone(),
                 "frequency" => search::frequency_names(&a),
+                _ if s.starts_with("seed:") => search::perturbed_names(&a, &input_names, s[5..].parse().expect("seed number")),
                 _ => panic!("unknown start {s}"),
             };
             (s.to_string(), n)
