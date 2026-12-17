@@ -61,3 +61,33 @@ Gzip saving against esbuild's names, each measured with the compressor it search
 Names tuned for one zlib keep most but not all of their gain under another: the zlib-rs outputs, measured with
 standard zlib, save 8–37% less (mostly 15–18%) than the standard-zlib outputs. The other way round, the JS outputs
 measured with standard zlib save about as much as the Rust ones on three (−6,618) and a little less elsewhere.
+
+## Experimental: incremental cost model (`--estimator model`)
+
+Instead of compressing each candidate with zlib, `src/model.rs` parses the file once the way zlib level 6 does
+(lazy matching, chain 128), prices tokens from whole-file frequencies, and for each candidate re-parses only small
+windows: around the renamed occurrences, around matches that copied from them, and around later text that now
+equals the renamed text. A window ends where its parse lines up with the baseline again.
+
+Environment knobs: `SHIBOMI_MINW` (8), `SHIBOMI_MAXW` (4096), `SHIBOMI_READERS` (1), `SHIBOMI_PARTNERS` (8),
+`SHIBOMI_TOPK` (0; with k > 0 the model ranks candidates and real zlib checks the current name and the top k),
+`SHIBOMI_PROF` (print time spent updating the baseline after a rename).
+
+4 passes, 2 starts, 4 cores, `--source-type module`; saving relative to the zlib estimator, Node gzip, all outputs verified:
+
+| bundle | zlib | model | model + zlib check of top 1 |
+| --- | --- | --- | --- |
+| rk-counter | 2.0 s, −259 B | 0.5 s, 84% | 0.9 s, 98% |
+| rk-ssr | 1.2 s, −214 B | 0.3 s, 67% | 0.6 s, 107% |
+| rk-all | 8.9 s, −891 B | 1.4 s, 88% | 2.8 s, 100% |
+| preact | 0.8 s, −149 B | 0.2 s, 60% | 0.4 s, 109% |
+| lodash | 19.6 s, −314 B | 3.9 s, 52% | 8.2 s, 108% |
+| vue | 26.1 s, −2447 B | 5.0 s, 82% | 10.7 s, 91% |
+| react | 40.2 s, −2034 B | 7.9 s, 40% | 14.7 s, 77% |
+| zod | 17.5 s, −2081 B | 8.0 s, 42% | 10.3 s, 85% |
+| d3 | 46.2 s, −4297 B | 18.2 s, 53% | 24.4 s, 82% |
+| three | 34.7 s, −7072 B | 33.4 s, 72% | 45.1 s, 94% |
+
+Most of the model's time (55% on rk-all, 70% on react, 90% on three) goes to updating the baseline after an
+accepted rename, which is O(file) each time (token splice, prefix costs, full index rebuild when the length
+changes). The estimates themselves are cheap.

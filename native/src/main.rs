@@ -3,6 +3,7 @@
 //! Prints a JSON report on stderr. Verification is left to the JS side (src/verify.mjs).
 
 mod analyze;
+mod model;
 mod search;
 
 use rayon::prelude::*;
@@ -23,6 +24,7 @@ fn main() {
     let threads: usize = opt("--threads").map_or(0, |v| v.parse().unwrap());
     let starts = opt("--starts").unwrap_or_else(|| "input,frequency".into());
     let dump = opt("--dump");
+    let estimator = opt("--estimator").unwrap_or_else(|| "zlib".into());
     let serial = if let Some(i) = args.iter().position(|a| a == "--serial") {
         args.remove(i);
         true
@@ -68,7 +70,9 @@ fn main() {
         })
         .collect();
     let o = search::Opts { candidates, max_passes: passes, parallel: !serial, ..Default::default() };
-    let run = |j: &(String, Vec<String>)| search::search(&a, &j.1, &o);
+    let run = |j: &(String, Vec<String>)| {
+        if estimator == "model" { model::search_model(&a, &j.1, &o) } else { search::search(&a, &j.1, &o) }
+    };
     let results: Vec<search::Result> =
         if serial { jobs.iter().map(run).collect() } else { jobs.par_iter().map(run).collect() };
     let mut best = (input_size, usize::MAX);

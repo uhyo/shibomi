@@ -120,13 +120,13 @@ pub fn frequency_names(a: &Analysis) -> Vec<String> {
     names.into_iter().map(|n| n.unwrap()).collect()
 }
 
-struct Renderer<'a> {
+pub(crate) struct Renderer<'a> {
     a: &'a Analysis,
     occ: Vec<(u32, u32, u32, Kind)>,
 }
 
 impl<'a> Renderer<'a> {
-    fn new(a: &'a Analysis) -> Self {
+    pub(crate) fn new(a: &'a Analysis) -> Self {
         let mut occ = Vec::new();
         for (i, b) in a.bindings.iter().enumerate() {
             for o in &b.ids {
@@ -140,7 +140,7 @@ impl<'a> Renderer<'a> {
         self.occ.partition_point(|o| (o.0 as usize) < x)
     }
     /// Output text for input range [from, to), with binding `ov.0` named `ov.1` instead of names[ov.0].
-    fn render(&self, mut from: usize, to: usize, names: &[String], ov: Option<(usize, &str)>, out: &mut Vec<u8>) {
+    pub(crate) fn render(&self, mut from: usize, to: usize, names: &[String], ov: Option<(usize, &str)>, out: &mut Vec<u8>) {
         let code = self.a.code.as_bytes();
         let mut k = self.lower(from);
         if k > 0 && self.occ[k - 1].1 as usize > from {
